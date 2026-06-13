@@ -1,0 +1,65 @@
+import Foundation
+
+/// User-tunable thresholds for automatic recording cleanup and AI auto-naming.
+/// All values live in UserDefaults so the Settings page binds to them directly.
+enum CleanupSettings {
+    /// Master switch for auto-deleting short recordings
+    static var enabled: Bool {
+        UserDefaults.standard.object(forKey: "cleanup.enabled") as? Bool ?? true
+    }
+    /// Recordings at or above this length are "long": kept indefinitely and AI-named
+    static var longThresholdMinutes: Int {
+        UserDefaults.standard.object(forKey: "cleanup.longMinutes") as? Int ?? 5
+    }
+    static var longThresholdSeconds: TimeInterval { TimeInterval(longThresholdMinutes) * 60 }
+    /// Short recordings are deleted this many days after they were made
+    static var deleteAfterDays: Int {
+        UserDefaults.standard.object(forKey: "cleanup.deleteDays") as? Int ?? 7
+    }
+    /// Whether long recordings get an AI-generated title
+    static var autoSummaryEnabled: Bool {
+        UserDefaults.standard.object(forKey: "cleanup.autoSummary") as? Bool ?? true
+    }
+    /// Target title length (characters, for CJK; words ≈ half for Latin scripts)
+    static var summaryMaxChars: Int {
+        UserDefaults.standard.object(forKey: "cleanup.summaryChars") as? Int ?? 10
+    }
+
+    /// Whether a session is eligible for auto-deletion. Always kept: pinned
+    /// recordings, recordings already AI-named (they were long enough to summarize,
+    /// so a later threshold change must not reclassify them away), and recordings
+    /// currently at or above the length threshold. Only short, un-pinned,
+    /// un-AI-named recordings expire `deleteAfterDays` after they were made.
+    static func isExpired(_ session: Session, now: Date,
+                          thresholdSeconds: TimeInterval, deleteAfterDays: Int) -> Bool {
+        guard !session.pinned else { return false }
+        guard session.titleState != .aiNamed else { return false }
+        guard session.duration < thresholdSeconds else { return false }
+        let cutoff = now.addingTimeInterval(-Double(deleteAfterDays) * 86_400)
+        return session.date < cutoff
+    }
+}
+
+/// Asks the configured AI model to summarize a long recording's transcript into a
+/// short title, so the history isn't full of near-identical auto-generated names.
+enum AutoNamer {
+    @MainActor
+    static func nameIfNeeded(sessionID: UUID, store: Store) {
+        guard CleanupSettings.autoSummaryEnabled, AICorrector.isConfigured else { return }
+        guard let session = store.session(sessionID) else { return }
+        // Only rename system-generated titles, never a user's or an already-AI'd one
+        guard session.titleState == .auto else { return }
+        guard session.duration >= CleanupSettings.longThresholdSeconds else { return }
+        guard let text = session.current?.displayText,
+              text.trimmingCharacters(in: .whitespacesAndNewlines).count >= 8 else { return }
+
+        let maxChars = CleanupSettings.summaryMaxChars
+        let language = session.language
+        Task {
+            guard let title = try? await AICorrector.summarize(text: text, maxChars: maxChars, language: language) else { return }
+            let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            store.setAITitle(trimmed, for: sessionID)
+        }
+    }
+}

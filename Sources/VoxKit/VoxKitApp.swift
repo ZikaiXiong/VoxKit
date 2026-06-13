@@ -79,6 +79,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         WindowPolicy.applyDockPreference()
+
+        // Prune expired short recordings once per launch
+        AppState.shared.store.runStartupCleanup()
     }
 
     func applicationWillTerminate(_ notification: Notification) {

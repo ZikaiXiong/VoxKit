@@ -143,6 +143,7 @@ final class TranscriptionService: ObservableObject {
             }
 
             store.appendTranscript(version, to: session.id)
+            AutoNamer.nameIfNeeded(sessionID: session.id, store: store)
             return version
         } catch {
             AppState.shared.errorMessage = L.t("Transcription failed for “\(session.title)”: ", "「\(session.title)」转写失败：")

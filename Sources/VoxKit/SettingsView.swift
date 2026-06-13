@@ -17,11 +17,17 @@ struct SettingsView: View {
     @AppStorage("models.custom") private var customModels = ""
     @AppStorage("ai.auto") private var aiAuto = false
     @AppStorage("ai.provider") private var aiProvider = AICorrector.providerID
+    @AppStorage("cleanup.enabled") private var cleanupEnabled = true
+    @AppStorage("cleanup.longMinutes") private var cleanupLongMinutes = 5
+    @AppStorage("cleanup.deleteDays") private var cleanupDeleteDays = 7
+    @AppStorage("cleanup.autoSummary") private var cleanupAutoSummary = true
+    @AppStorage("cleanup.summaryChars") private var cleanupSummaryChars = 10
 
     var body: some View {
         Form {
             generalSection
             dictationSection
+            storageSection
             appleSection
             aiSection
             keysSection
@@ -29,6 +35,49 @@ struct SettingsView: View {
             aboutSection
         }
         .formStyle(.grouped)
+    }
+
+    // MARK: Recordings & cleanup
+
+    private var storageSection: some View {
+        Section(L.t("Recordings & Cleanup", "录音与清理")) {
+            Toggle(L.t("Auto-delete short recordings", "自动删除短录音"), isOn: $cleanupEnabled)
+            if cleanupEnabled {
+                Stepper(value: $cleanupLongMinutes, in: 1...120) {
+                    HStack {
+                        Text(L.t("　└ Treat recordings under", "　└ 少于此时长视为临时"))
+                        Spacer()
+                        Text(L.t("\(cleanupLongMinutes) min", "\(cleanupLongMinutes) 分钟"))
+                            .foregroundStyle(.secondary).monospacedDigit()
+                    }
+                }
+                Stepper(value: $cleanupDeleteDays, in: 1...365) {
+                    HStack {
+                        Text(L.t("　└ Delete temporary ones after", "　└ 临时录音保留"))
+                        Spacer()
+                        Text(L.t("\(cleanupDeleteDays) day(s)", "\(cleanupDeleteDays) 天"))
+                            .foregroundStyle(.secondary).monospacedDigit()
+                    }
+                }
+            }
+            Text(L.t("Longer recordings and pinned ones are always kept. Cleanup runs once at launch.",
+                     "更长的录音和已置顶的录音永不自动删除；清理在每次启动时执行一次。"))
+                .font(.caption).foregroundStyle(.secondary)
+
+            Toggle(L.t("Auto-name long recordings with an AI summary", "用 AI 摘要自动命名长录音"), isOn: $cleanupAutoSummary)
+            if cleanupAutoSummary {
+                Stepper(value: $cleanupSummaryChars, in: 4...30) {
+                    HStack {
+                        Text(L.t("　└ Title length", "　└ 标题长度"))
+                        Spacer()
+                        Text(L.t("\(cleanupSummaryChars) chars", "\(cleanupSummaryChars) 字"))
+                            .foregroundStyle(.secondary).monospacedDigit()
+                    }
+                }
+                .help(L.t("Uses the AI Cleanup model; only system-generated titles are replaced",
+                          "使用 AI 清理模型；只替换系统自动生成的标题"))
+            }
+        }
     }
 
     // MARK: General

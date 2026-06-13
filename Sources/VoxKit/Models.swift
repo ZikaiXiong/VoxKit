@@ -64,6 +64,9 @@ struct TranscriptVersion: Codable, Identifiable, Hashable {
 }
 
 struct Session: Codable, Identifiable, Hashable {
+    /// How the title was set, so auto-renaming never overwrites a user's choice
+    enum TitleState: String, Codable { case auto, aiNamed, userEdited }
+
     var id = UUID()
     var title: String
     var date = Date()
@@ -73,6 +76,9 @@ struct Session: Codable, Identifiable, Hashable {
     var language: String = "auto"
     var transcripts: [TranscriptVersion] = []
     var currentTranscriptID: UUID?
+    /// Pinned recordings are never auto-deleted
+    var pinned: Bool = false
+    var titleState: TitleState = .auto
 
     var current: TranscriptVersion? {
         if let id = currentTranscriptID, let v = transcripts.first(where: { $0.id == id }) { return v }
@@ -81,6 +87,26 @@ struct Session: Codable, Identifiable, Hashable {
 
     static func autoTitle(mode: TranscriptionMode, date: Date = Date()) -> String {
         "\(mode.label) \(Format.shortDate(date))"
+    }
+}
+
+extension Session {
+    /// Migration-safe decoding: Swift's synthesized decoder throws on missing keys,
+    /// so existing sessions.json (without `pinned`/`titleState`) is read here with
+    /// defaults. Encoding stays synthesized.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        date = try c.decodeIfPresent(Date.self, forKey: .date) ?? Date()
+        mode = try c.decodeIfPresent(TranscriptionMode.self, forKey: .mode) ?? .quick
+        duration = try c.decodeIfPresent(TimeInterval.self, forKey: .duration) ?? 0
+        audioFileName = try c.decodeIfPresent(String.self, forKey: .audioFileName) ?? ""
+        language = try c.decodeIfPresent(String.self, forKey: .language) ?? "auto"
+        transcripts = try c.decodeIfPresent([TranscriptVersion].self, forKey: .transcripts) ?? []
+        currentTranscriptID = try c.decodeIfPresent(UUID.self, forKey: .currentTranscriptID)
+        pinned = try c.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
+        titleState = try c.decodeIfPresent(TitleState.self, forKey: .titleState) ?? .auto
     }
 }
 

@@ -229,9 +229,56 @@ enum AICorrector {
         return chunks.isEmpty ? [TextChunk(text: text, separator: "")] : chunks
     }
 
+    // MARK: Summarization (auto-naming long recordings)
+
+    /// Produces a short title (≈ maxChars CJK chars / a few words) from a transcript.
+    static func summarize(text: String, maxChars: Int, language: String) async throws -> String {
+        let trimmed = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(4000))
+        guard !trimmed.isEmpty, isConfigured else {
+            throw VoxError.message(L.t("AI is not configured.", "AI 还没有配置。"))
+        }
+        let system = summaryPrompt(maxChars: maxChars, language: language)
+        let raw = providerID == appleID
+            ? try await appleRespond(instructions: system, prompt: trimmed)
+            : try await chat(system: system, user: trimmed)
+        return sanitizeTitle(raw, maxChars: maxChars)
+    }
+
+    private static func summaryPrompt(maxChars: Int, language: String) -> String {
+        L.t("""
+            You title voice recordings. Read the transcript and write one very short title \
+            capturing its main topic — at most \(maxChars) characters for Chinese/Japanese, \
+            or about \(max(2, maxChars / 2)) words for English and other Latin-script languages. \
+            Match the transcript's language. Output ONLY the title: no quotes, no surrounding \
+            punctuation, no explanation, no prefix like "Title:".
+            """, """
+            你为语音录音起标题。阅读转写文本，写出一个非常简短、概括主要内容的标题——\
+            中文/日文不超过 \(maxChars) 个字，英文等拉丁文字约 \(max(2, maxChars / 2)) 个单词。\
+            标题语言与文本一致。只输出标题本身：不要引号、不要前后标点、不要解释、不要「标题：」之类的前缀。
+            """)
+    }
+
+    /// Cleans a model's title output into a single tidy line
+    static func sanitizeTitle(_ raw: String, maxChars: Int) -> String {
+        var t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let firstLine = t.split(separator: "\n").first { t = String(firstLine) }
+        t = t.trimmingCharacters(in: CharacterSet(charactersIn: "\"'“”「」『』 .。"))
+        // Drop a leading "Title:" / "标题：" prefix if the model added one
+        for prefix in ["Title:", "title:", "标题:", "标题："] where t.hasPrefix(prefix) {
+            t = String(t.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+        }
+        // Generous hard cap so a runaway response can't become the title
+        if t.count > maxChars * 4 { t = String(t.prefix(maxChars * 4)) }
+        return t
+    }
+
     // MARK: On-device Apple model
 
     private static func appleCorrect(chunk: String, instructions: String) async throws -> String {
+        try await appleRespond(instructions: instructions, prompt: wrap(chunk))
+    }
+
+    private static func appleRespond(instructions: String, prompt: String) async throws -> String {
         #if canImport(FoundationModels)
         if #available(macOS 26.0, *) {
             // Relaxed guardrails made for transcription/translation-style content transformation —
@@ -243,7 +290,7 @@ enum AICorrector {
             }
             let session = LanguageModelSession(model: model, instructions: instructions)
             do {
-                let response = try await session.respond(to: wrap(chunk))
+                let response = try await session.respond(to: prompt)
                 return response.content
             } catch let error as LanguageModelSession.GenerationError {
                 if case .guardrailViolation = error {
@@ -261,6 +308,10 @@ enum AICorrector {
     // MARK: OpenAI-compatible chat/completions
 
     private static func chatCorrect(chunk: String, system: String) async throws -> String {
+        try await chat(system: system, user: wrap(chunk))
+    }
+
+    private static func chat(system: String, user: String) async throws -> String {
         let provider = Providers.by(providerID)
         let base = ProviderConfig.baseURL(provider).trimmingCharacters(in: .whitespaces)
         guard !base.isEmpty,
@@ -281,7 +332,7 @@ enum AICorrector {
             "temperature": 0.2,
             "messages": [
                 ["role": "system", "content": system],
-                ["role": "user", "content": wrap(chunk)],
+                ["role": "user", "content": user],
             ],
         ]
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)

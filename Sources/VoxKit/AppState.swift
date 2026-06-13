@@ -357,6 +357,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
                         processingDetail = nil
                     }
                     store.appendTranscript(version, to: session.id)
+                    AutoNamer.nameIfNeeded(sessionID: session.id, store: store)
                     deliverQuickResult(version.displayText, sessionID: session.id, transcriptID: version.id)
                     delivered = true
                 }

@@ -119,9 +119,19 @@ final class Store: ObservableObject {
     }
 
     func delete(_ session: Session) {
-        try? FileManager.default.removeItem(at: audioURL(for: session))
+        trashAudio(for: session)
         sessions.removeAll { $0.id == session.id }
         scheduleSave()
+    }
+
+    /// Moves a recording's audio to the system Trash (recoverable), falling back
+    /// to a hard delete only if trashing isn't possible.
+    private func trashAudio(for session: Session) {
+        let url = audioURL(for: session)
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        if (try? FileManager.default.trashItem(at: url, resultingItemURL: nil)) == nil {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
     func appendTranscript(_ version: TranscriptVersion, to sessionID: UUID) {
@@ -150,8 +160,43 @@ final class Store: ObservableObject {
             set: { [weak self] newValue in
                 guard let self, let i = self.sessions.firstIndex(where: { $0.id == sessionID }) else { return }
                 self.sessions[i].title = newValue
+                self.sessions[i].titleState = .userEdited   // a manual title is never auto-overwritten
                 self.scheduleSave()
             })
+    }
+
+    /// Sets an AI-generated title, but only if the user hasn't named it in the meantime
+    func setAITitle(_ title: String, for sessionID: UUID) {
+        guard let i = sessions.firstIndex(where: { $0.id == sessionID }),
+              sessions[i].titleState == .auto else { return }
+        sessions[i].title = title
+        sessions[i].titleState = .aiNamed
+        scheduleSave()
+    }
+
+    func togglePin(_ sessionID: UUID) {
+        guard let i = sessions.firstIndex(where: { $0.id == sessionID }) else { return }
+        sessions[i].pinned.toggle()
+        scheduleSave()
+    }
+
+    /// Deletes expired short recordings. Run once at launch.
+    /// Long recordings (≥ threshold) and pinned recordings are always kept.
+    func runStartupCleanup() {
+        guard CleanupSettings.enabled else { return }
+        let now = Date()
+        let threshold = CleanupSettings.longThresholdSeconds
+        let days = CleanupSettings.deleteAfterDays
+        let expired = sessions.filter {
+            CleanupSettings.isExpired($0, now: now, thresholdSeconds: threshold, deleteAfterDays: days)
+        }
+        guard !expired.isEmpty else { return }
+        for session in expired {
+            trashAudio(for: session)
+        }
+        let expiredIDs = Set(expired.map(\.id))
+        sessions.removeAll { expiredIDs.contains($0.id) }
+        scheduleSave()
     }
 
     func correctedBinding(sessionID: UUID, transcriptID: UUID) -> Binding<String> {
@@ -174,10 +219,11 @@ final class Store: ObservableObject {
             let duration = try await Task.detached(priority: .userInitiated) {
                 try AudioChunker.transcodeToStandardWAV(from: url, to: dest)
             }.value
-            let session = Session(
+            var session = Session(
                 title: url.deletingPathExtension().lastPathComponent,
                 mode: .meeting, duration: duration,
                 audioFileName: dest.lastPathComponent)
+            session.titleState = .userEdited   // the imported filename is a deliberate name
             add(session)
             return session
         } catch {

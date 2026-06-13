@@ -58,6 +58,12 @@ private struct HistoryContent: View {
                     ForEach(filtered) { session in
                         SessionRow(session: session, progress: service.progress[session.id])
                             .contextMenu {
+                                Button {
+                                    store.togglePin(session.id)
+                                } label: {
+                                    Label(session.pinned ? L.t("Unpin", "取消置顶") : L.t("Pin (never auto-delete)", "置顶（不自动删除）"),
+                                          systemImage: session.pinned ? "pin.slash" : "pin")
+                                }
                                 Button(role: .destructive) {
                                     store.delete(session)
                                     if state.selectedSessionID == session.id { state.selectedSessionID = nil }
@@ -114,6 +120,11 @@ private struct SessionRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack {
+                if session.pinned {
+                    Image(systemName: "pin.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
                 Text(session.title)
                     .font(.callout.weight(.medium))
                     .lineLimit(1)

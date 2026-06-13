@@ -82,6 +82,15 @@ private struct DetailContent: View {
                     .textFieldStyle(.plain)
                     .font(.title2.weight(.semibold))
                 Spacer()
+                Button {
+                    store.togglePin(session.id)
+                } label: {
+                    Image(systemName: live.pinned ? "pin.fill" : "pin")
+                        .foregroundStyle(live.pinned ? Color.orange : Color.secondary)
+                }
+                .help(live.pinned
+                      ? L.t("Pinned — never auto-deleted. Click to unpin.", "已置顶——永不自动删除。点击取消。")
+                      : L.t("Pin to protect from auto-delete", "置顶以防止自动删除"))
                 Button(role: .destructive) {
                     store.delete(live)
                     state.selectedSessionID = nil
