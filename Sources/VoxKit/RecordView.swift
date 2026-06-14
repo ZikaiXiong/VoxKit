@@ -151,9 +151,7 @@ private struct RecordContent: View {
         if busyRecording {
             VStack(spacing: 8) {
                 ForEach(meetingRecorder.lanes) { lane in
-                    LaneMeterRow(recorder: lane.recorder, name: lane.source.displayName,
-                                 kind: lane.source.kind, failed: lane.failed,
-                                 active: state.phase == .recording)
+                    LaneMeterRow(lane: lane, active: state.phase == .recording)
                 }
             }
             .frame(maxWidth: 440)
@@ -285,8 +283,8 @@ private struct MeetingSetupView: View {
             ForEach(state.availableMeetingSources()) { source in
                 MeetingSourceRow(state: state, source: source)
             }
-            Text(L.t("To capture system / meeting-app audio, install a loopback device (e.g. BlackHole) and select it here.",
-                     "若要录制系统/会议软件的声音，请安装一个回环音频设备（如 BlackHole）并在此选择它。"))
+            Text(L.t("“System Audio (Native)” captures your Mac's sound with no extra software (asks for Screen Recording permission on first use). A loopback device like BlackHole also works.",
+                     "「系统声音（原生）」无需安装任何软件即可录制电脑的声音（首次使用会请求「屏幕录制」权限）。回环设备（如 BlackHole）同样可用。"))
                 .font(.caption2).foregroundStyle(.tertiary)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -313,11 +311,11 @@ private struct MeetingSourceRow: View {
             .labelsHidden()
             .toggleStyle(.checkbox)
 
-            Image(systemName: source.kind == .systemLoopback ? "speaker.wave.2.fill" : "mic.fill")
-                .foregroundStyle(source.kind == .systemLoopback ? Color.purple : Color.secondary)
+            Image(systemName: source.kind == .microphone ? "mic.fill" : "speaker.wave.2.fill")
+                .foregroundStyle(source.kind == .microphone ? Color.secondary : Color.purple)
                 .frame(width: 16)
 
-            if isSelected {
+            if isSelected && source.kind != .systemAudioNative {
                 TextField(source.displayName, text: Binding(
                     get: { state.meetingNames[source.deviceUID] ?? source.displayName },
                     set: { state.meetingNames[source.deviceUID] = $0 }
@@ -328,7 +326,9 @@ private struct MeetingSourceRow: View {
                 Text(source.displayName).foregroundStyle(.secondary).lineLimit(1)
             }
 
-            if source.kind == .systemLoopback {
+            if source.kind == .systemAudioNative {
+                TagChip(text: L.t("native", "原生"), color: .blue)
+            } else if source.kind == .systemLoopback {
                 TagChip(text: L.t("loopback", "回环"), color: .purple)
             }
             Spacer()
@@ -339,23 +339,24 @@ private struct MeetingSourceRow: View {
 // MARK: - Per-track level meter (during recording)
 
 private struct LaneMeterRow: View {
-    @ObservedObject var recorder: AudioRecorder
-    let name: String
-    let kind: AudioSource.Kind
-    let failed: Bool
+    @ObservedObject var lane: MeetingRecorder.Lane
     let active: Bool
+
+    private var icon: String {
+        if lane.failed { return "exclamationmark.triangle.fill" }
+        return lane.source.kind == .microphone ? "mic.fill" : "speaker.wave.2.fill"
+    }
 
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: failed ? "exclamationmark.triangle.fill"
-                  : (kind == .systemLoopback ? "speaker.wave.2.fill" : "mic.fill"))
-                .foregroundStyle(failed ? Color.orange : Color.secondary)
+            Image(systemName: icon)
+                .foregroundStyle(lane.failed ? Color.orange : Color.secondary)
                 .frame(width: 18)
-            Text(name).font(.callout).lineLimit(1).frame(width: 150, alignment: .leading)
-            if failed {
+            Text(lane.source.displayName).font(.callout).lineLimit(1).frame(width: 150, alignment: .leading)
+            if lane.failed {
                 Text(L.t("could not open", "无法打开")).font(.caption).foregroundStyle(.orange)
             } else {
-                LevelMeter(level: active ? recorder.level : 0, barCount: 15,
+                LevelMeter(level: active ? lane.level : 0, barCount: 15,
                            maxBarHeight: 22, minBarHeight: 3)
             }
             Spacer()

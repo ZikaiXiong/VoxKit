@@ -30,8 +30,10 @@ Currently 0.x — it works well, but expect rough edges.
 - Quick Dictation and Meeting modes each remember their own service and model
 
 **Meeting recording — multi-track**
-- Pick several audio sources before recording (mic, plus a loopback device like
-  BlackHole for system/meeting-app audio) and capture each to its own track
+- Pick several audio sources before recording and capture each to its own track:
+  your mic, **native system audio** (ScreenCaptureKit — captures your Mac's sound with
+  no extra software, just a one-time Screen Recording permission), or a loopback device
+  like BlackHole
 - After the meeting, a track manager lets you play tracks, mix selected tracks
   offline into a new file, and transcribe any track or mix — e.g. "remote audio
   only", "my mic only", or a full mix — each transcript tagged with its source

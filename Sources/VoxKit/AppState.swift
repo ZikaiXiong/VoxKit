@@ -313,9 +313,13 @@ final class AppState: ObservableObject, @unchecked Sendable {
                     kind: .microphone, deviceUID: "", channels: 1, sampleRate: 16000)
     }
 
-    /// All selectable sources: the system default plus every CoreAudio input device.
+    /// All selectable sources: system default mic, native system audio (ScreenCaptureKit),
+    /// then every CoreAudio input device (including any loopback).
     func availableMeetingSources() -> [AudioSource] {
         var list = [Self.systemDefaultSource()]
+        list.append(AudioSource(displayName: L.t("System Audio (Native, macOS 13+)", "系统声音（原生，macOS 13+）"),
+                                kind: .systemAudioNative, deviceUID: AudioSource.nativeSystemUID,
+                                channels: 2, sampleRate: 48000))
         for d in AudioDeviceManager.shared.devices {
             let kind: AudioSource.Kind = AudioSource.looksLikeLoopback(name: d.name) ? .systemLoopback : .microphone
             list.append(AudioSource(displayName: d.name, kind: kind, deviceUID: d.id,
@@ -342,7 +346,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
         let folderName = store.createMeetingFolder()
         let tracksDir = store.meetingTracksDir(folderName: folderName)
         do {
-            try meetingRecorder.start(sources: sources, tracksDir: tracksDir)
+            try await meetingRecorder.start(sources: sources, tracksDir: tracksDir)
         } catch {
             try? FileManager.default.removeItem(at: store.audioDir.appendingPathComponent(folderName))
             errorMessage = L.t("Failed to start the meeting recording: ", "会议录音启动失败：") + error.localizedDescription
@@ -354,11 +358,11 @@ final class AppState: ObservableObject, @unchecked Sendable {
         phase = .recording
     }
 
-    private func stopMeeting() {
+    private func stopMeeting() async {
         guard let folderName = pendingMeetingFolder else { isMeetingRecording = false; phase = .idle; return }
         pendingMeetingFolder = nil
         isMeetingRecording = false
-        let (tracks, warnings, duration) = meetingRecorder.stop()
+        let (tracks, warnings, duration) = await meetingRecorder.stop()
 
         guard duration > 0.4, !tracks.isEmpty else {
             try? FileManager.default.removeItem(at: store.audioDir.appendingPathComponent(folderName))
@@ -465,7 +469,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
         guard isRecording else { return }
         if isMeetingRecording {
             phase = .processing
-            stopMeeting()
+            await stopMeeting()
             return
         }
         let mode = activeMode

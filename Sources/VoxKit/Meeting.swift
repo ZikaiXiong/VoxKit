@@ -4,7 +4,10 @@ import Foundation
 /// Built from `AudioDeviceManager`; a loopback device (BlackHole / Loopback / …)
 /// shows up here like any other input and is flagged by name heuristic.
 struct AudioSource: Codable, Hashable, Identifiable {
-    enum Kind: String, Codable { case microphone, systemLoopback, unknown }
+    enum Kind: String, Codable { case microphone, systemLoopback, systemAudioNative, unknown }
+
+    /// Sentinel device UID for the native ScreenCaptureKit system-audio source
+    static let nativeSystemUID = "__voxkit_native_system_audio__"
 
     var id: String { deviceUID }
     var displayName: String          // user-renamable label, e.g. "My Mic" / "Zoom Audio"
@@ -36,6 +39,8 @@ struct Track: Codable, Hashable, Identifiable {
     var startOffset: TimeInterval = 0
     var includeByDefault: Bool = true
     var warning: String?             // e.g. "device disconnected mid-recording"
+    /// Capture backend: "avfoundation" or "screen_capture_kit" (Optional → migration-safe)
+    var backend: String?
 }
 
 /// A mix generated offline from selected tracks — a file under `mixes/`.
@@ -70,6 +75,7 @@ struct MeetingManifest: Codable {
         var id: String
         var source: String
         var kind: String
+        var backend: String
         var deviceUID: String
         var path: String
         var sampleRate: Double
@@ -104,6 +110,7 @@ struct MeetingManifest: Codable {
         sampleRate = meeting.sampleRate
         tracks = meeting.tracks.map {
             TrackEntry(id: $0.id.uuidString, source: $0.sourceName, kind: $0.kind.rawValue,
+                       backend: $0.backend ?? "avfoundation",
                        deviceUID: $0.deviceUID, path: "tracks/\($0.fileName)",
                        sampleRate: $0.sampleRate, channels: $0.channels,
                        duration: $0.duration, startOffset: $0.startOffset, warning: $0.warning)

@@ -67,7 +67,7 @@ struct MeetingPanel: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(track.sourceName).font(.callout).lineLimit(1)
                 HStack(spacing: 6) {
-                    Image(systemName: track.kind == .systemLoopback ? "speaker.wave.2" : "mic")
+                    Image(systemName: track.kind == .microphone ? "mic" : "speaker.wave.2")
                         .font(.caption2).foregroundStyle(.tertiary)
                     Text(Format.mmss(track.duration)).font(.caption2).foregroundStyle(.tertiary)
                     if let w = track.warning {
