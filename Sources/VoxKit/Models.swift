@@ -79,6 +79,8 @@ struct Session: Codable, Identifiable, Hashable {
     /// Pinned recordings are never auto-deleted
     var pinned: Bool = false
     var titleState: TitleState = .auto
+    /// Multi-track meeting payload; nil for classic single-file recordings
+    var meeting: MeetingData?
 
     var current: TranscriptVersion? {
         if let id = currentTranscriptID, let v = transcripts.first(where: { $0.id == id }) { return v }
@@ -107,6 +109,7 @@ extension Session {
         currentTranscriptID = try c.decodeIfPresent(UUID.self, forKey: .currentTranscriptID)
         pinned = try c.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
         titleState = try c.decodeIfPresent(TitleState.self, forKey: .titleState) ?? .auto
+        meeting = try c.decodeIfPresent(MeetingData.self, forKey: .meeting)
     }
 }
 

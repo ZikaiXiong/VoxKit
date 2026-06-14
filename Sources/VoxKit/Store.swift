@@ -125,12 +125,57 @@ final class Store: ObservableObject {
     }
 
     /// Moves a recording's audio to the system Trash (recoverable), falling back
-    /// to a hard delete only if trashing isn't possible.
+    /// to a hard delete only if trashing isn't possible. For meetings this is the
+    /// whole meeting folder; for classic recordings the single audio file.
     private func trashAudio(for session: Session) {
-        let url = audioURL(for: session)
-        guard FileManager.default.fileExists(atPath: url.path) else { return }
-        if (try? FileManager.default.trashItem(at: url, resultingItemURL: nil)) == nil {
-            try? FileManager.default.removeItem(at: url)
+        let target = meetingFolder(for: session) ?? audioURL(for: session)
+        guard FileManager.default.fileExists(atPath: target.path) else { return }
+        if (try? FileManager.default.trashItem(at: target, resultingItemURL: nil)) == nil {
+            try? FileManager.default.removeItem(at: target)
+        }
+    }
+
+    // MARK: Meeting folders (multi-track recordings)
+
+    func meetingFolder(for session: Session) -> URL? {
+        guard let name = session.meeting?.folderName else { return nil }
+        return audioDir.appendingPathComponent(name, isDirectory: true)
+    }
+    func tracksDir(for session: Session) -> URL? {
+        meetingFolder(for: session)?.appendingPathComponent("tracks", isDirectory: true)
+    }
+    func mixesDir(for session: Session) -> URL? {
+        meetingFolder(for: session)?.appendingPathComponent("mixes", isDirectory: true)
+    }
+    func trackURL(for session: Session, fileName: String) -> URL? {
+        tracksDir(for: session)?.appendingPathComponent(fileName)
+    }
+    func mixURL(for session: Session, fileName: String) -> URL? {
+        mixesDir(for: session)?.appendingPathComponent(fileName)
+    }
+
+    /// Creates `Audio/<date>_<id>/{tracks,mixes}/` and returns the folder name.
+    func createMeetingFolder() -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        let name = "\(f.string(from: Date()))_\(UUID().uuidString.prefix(8))"
+        let folder = audioDir.appendingPathComponent(name, isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder.appendingPathComponent("tracks"), withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: folder.appendingPathComponent("mixes"), withIntermediateDirectories: true)
+        return name
+    }
+
+    /// Writes manifest.json into the meeting folder — a human-readable export
+    /// artifact; the app never reads it back (sessions.json is the source of truth).
+    func writeManifest(for session: Session) {
+        guard let meeting = session.meeting, let folder = meetingFolder(for: session) else { return }
+        let manifest = MeetingManifest(session: session, meeting: meeting)
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        enc.dateEncodingStrategy = .iso8601
+        if let data = try? enc.encode(manifest) {
+            try? data.write(to: folder.appendingPathComponent("manifest.json"), options: .atomic)
         }
     }
 
