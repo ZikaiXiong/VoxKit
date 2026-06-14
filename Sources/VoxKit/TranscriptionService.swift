@@ -21,8 +21,9 @@ final class TranscriptionService: ObservableObject {
 
     @discardableResult
     func transcribe(session: Session, provider: Provider, model: String,
-                    language: LanguageChoice, store: Store) async -> TranscriptVersion? {
-        let audioURL = store.audioURL(for: session)
+                    language: LanguageChoice, store: Store,
+                    audioURL: URL? = nil, sourceLabel: String? = nil) async -> TranscriptVersion? {
+        let audioURL = audioURL ?? store.audioURL(for: session)
         progress[session.id] = Progress(done: 0, total: 0)
         defer { progress[session.id] = nil }
 
@@ -117,6 +118,7 @@ final class TranscriptionService: ObservableObject {
                 providerID: provider.id, model: model, language: language.rawValue,
                 originalText: joined, chunkCount: chunks.count,
                 note: failures > 0 ? L.t("\(failures)/\(chunks.count) chunks failed", "\(failures)/\(chunks.count) 段失败") : nil)
+            version.source = sourceLabel
 
             // 5. Optional: AI grammar correction (holistic proofread using the user glossary)
             if AICorrector.autoEnabled && AICorrector.isConfigured && failures == 0 {

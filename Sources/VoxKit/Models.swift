@@ -54,6 +54,8 @@ struct TranscriptVersion: Codable, Identifiable, Hashable {
     var correctedText: String?
     var chunkCount: Int = 1
     var note: String?
+    /// For meeting transcripts: which track or mix this came from (Optional → migration-safe)
+    var source: String?
 
     /// Prefers the corrected text when available
     var displayText: String {

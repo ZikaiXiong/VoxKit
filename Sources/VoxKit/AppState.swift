@@ -97,6 +97,8 @@ final class AppState: ObservableObject, @unchecked Sendable {
     @Published var meetingNames: [String: String] = [:]
     private(set) var isMeetingRecording = false
     private var pendingMeetingFolder: String?
+    /// True while an offline mix is being generated (drives a progress indicator)
+    @Published var meetingMixing = false
     /// Provider/model captured at recording start (per-mode selection)
     private(set) var activeProvider: Provider = Providers.appleLocal
     private var activeModel = ""
@@ -382,6 +384,45 @@ final class AppState: ObservableObject, @unchecked Sendable {
         phase = .idle
         if !warnings.isEmpty {
             errorMessage = L.t("Meeting saved with warnings:\n", "会议已保存，但有提示：\n") + warnings.joined(separator: "\n")
+        }
+    }
+
+    /// Generates an offline mix from selected tracks and stores it on the session.
+    func createMeetingMix(sessionID: UUID, trackIDs: [UUID], name: String) async {
+        guard let session = store.session(sessionID), let meeting = session.meeting else { return }
+        let tracks = meeting.tracks.filter { trackIDs.contains($0.id) }
+        guard !tracks.isEmpty else { return }
+        let urls = tracks.compactMap { store.trackURL(for: session, fileName: $0.fileName) }
+        guard urls.count == tracks.count else { return }
+        let fileName = "mix_\(UUID().uuidString.prefix(6)).wav"
+        guard let dest = store.mixURL(for: session, fileName: fileName) else { return }
+
+        meetingMixing = true
+        defer { meetingMixing = false }
+        do {
+            let duration = try await Task.detached(priority: .userInitiated) {
+                try AudioMixer.mix(trackURLs: urls, into: dest)
+            }.value
+            store.appendMix(Mix(name: name, fileName: fileName, trackIDs: trackIDs, duration: duration), to: sessionID)
+        } catch {
+            errorMessage = L.t("Mix failed: ", "混音失败：") + error.localizedDescription
+        }
+    }
+
+    /// Transcribes a specific track or mix of a meeting, tagging the result.
+    func transcribeMeetingAudio(session: Session, audioURL: URL, label: String) {
+        let p = provider(for: .meeting)
+        let m = resolvedModel(forProvider: p.id, mode: .meeting)
+        if p.needsKey && !Keychain.has(account: p.id) {
+            errorMessage = L.t("\(p.displayName) has no API key yet. Add one in Settings.",
+                               "\(p.displayName) 还没有配置 API Key，请到「设置」中填写。")
+            return
+        }
+        let lang = LanguageChoice(rawValue: session.language) ?? .auto
+        let store = self.store
+        Task {
+            await self.service.transcribe(session: session, provider: p, model: m, language: lang,
+                                          store: store, audioURL: audioURL, sourceLabel: label)
         }
     }
 

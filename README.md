@@ -29,15 +29,17 @@ Currently 0.x — it works well, but expect rough edges.
   OpenAI-compatible endpoint
 - Quick Dictation and Meeting modes each remember their own service and model
 
-**Meeting transcription**
-- Long-form recording with pause/resume; transcription runs in the background
-- Speaker diarization via AssemblyAI (`[02:15] Speaker A: …`), with hours-long audio
-  handled in a single request
-- For chunk-limited models, long recordings are split automatically at quiet points
-  and merged back with timestamps
-- Every recording is kept in a local library — re-transcribe with a different model
-  any time, compare versions side by side, drag in external audio files
-  (wav/mp3/m4a/aac/flac/aiff/caf) to transcribe them too
+**Meeting recording — multi-track**
+- Pick several audio sources before recording (mic, plus a loopback device like
+  BlackHole for system/meeting-app audio) and capture each to its own track
+- After the meeting, a track manager lets you play tracks, mix selected tracks
+  offline into a new file, and transcribe any track or mix — e.g. "remote audio
+  only", "my mic only", or a full mix — each transcript tagged with its source
+- Speaker diarization via AssemblyAI / OpenAI (`[02:15] Speaker A: …`); long audio is
+  split automatically at quiet points and merged back with timestamps
+- Every recording is kept in a local library (meetings as `tracks/` + `mixes/` +
+  `manifest.json`) — re-transcribe with a different model any time, compare versions,
+  drag in external audio files (wav/mp3/m4a/aac/flac/aiff/caf) too
 
 **Text-to-speech**
 - A dedicated Speak page turns text into audio: system voices (free, offline,

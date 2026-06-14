@@ -30,9 +30,8 @@ final class Store: ObservableObject {
     private var speechFile: URL { rootDir.appendingPathComponent("speech.json") }
 
     private func load() {
-        if let data = try? Data(contentsOf: sessionsFile),
-           let decoded = try? JSONDecoder().decode([Session].self, from: data) {
-            sessions = decoded
+        if let data = try? Data(contentsOf: sessionsFile), !data.isEmpty {
+            sessions = Self.decodeSessionsTolerantly(data, backupFile: sessionsFile)
         }
         if let data = try? Data(contentsOf: lexiconFile),
            let decoded = try? JSONDecoder().decode(LexiconData.self, from: data) {
@@ -43,6 +42,27 @@ final class Store: ObservableObject {
            let decoded = try? JSONDecoder().decode([SpeechItem].self, from: data) {
             speechItems = decoded
         }
+    }
+
+    /// Decodes the sessions array without letting one bad element wipe the rest.
+    /// Array decoding is all-or-nothing, so on any failure we back up the original
+    /// file and salvage every element that still decodes individually.
+    nonisolated static func decodeSessionsTolerantly(_ data: Data, backupFile: URL?) -> [Session] {
+        if let all = try? JSONDecoder().decode([Session].self, from: data) { return all }
+        // Fast path failed — preserve the original before anything can overwrite it.
+        if let backupFile {
+            try? data.write(to: backupFile.appendingPathExtension("bak"), options: .atomic)
+        }
+        guard let array = try? JSONSerialization.jsonObject(with: data) as? [Any] else { return [] }
+        let decoder = JSONDecoder()
+        var salvaged: [Session] = []
+        for element in array {
+            if let elementData = try? JSONSerialization.data(withJSONObject: element),
+               let session = try? decoder.decode(Session.self, from: elementData) {
+                salvaged.append(session)
+            }
+        }
+        return salvaged
     }
 
     /// One-time migration: the old correction-rule system stored wrong→right
@@ -182,6 +202,51 @@ final class Store: ObservableObject {
         if let data = try? enc.encode(manifest) {
             try? data.write(to: folder.appendingPathComponent("manifest.json"), options: .atomic)
         }
+    }
+
+    /// The audio a session transcribes/plays by default: the default mix, or the
+    /// single track for a one-source meeting, or the flat file for classic recordings.
+    func primaryAudioURL(for session: Session) -> URL? {
+        if let meeting = session.meeting {
+            if let mixID = meeting.defaultMixID, let mix = meeting.mixes.first(where: { $0.id == mixID }) {
+                return mixURL(for: session, fileName: mix.fileName)
+            }
+            if meeting.tracks.count == 1 {
+                return trackURL(for: session, fileName: meeting.tracks[0].fileName)
+            }
+            return nil   // multiple tracks, no mix yet — the user must pick one
+        }
+        return session.audioFileName.isEmpty ? nil : audioURL(for: session)
+    }
+
+    func appendMix(_ mix: Mix, to sessionID: UUID) {
+        guard let i = sessions.firstIndex(where: { $0.id == sessionID }), var m = sessions[i].meeting else { return }
+        m.mixes.append(mix)
+        if m.defaultMixID == nil { m.defaultMixID = mix.id }
+        sessions[i].meeting = m
+        scheduleSave()
+        writeManifest(for: sessions[i])
+    }
+
+    func setDefaultMix(_ mixID: UUID, for sessionID: UUID) {
+        guard let i = sessions.firstIndex(where: { $0.id == sessionID }), var m = sessions[i].meeting else { return }
+        m.defaultMixID = mixID
+        sessions[i].meeting = m
+        scheduleSave()
+        writeManifest(for: sessions[i])
+    }
+
+    func deleteMix(_ mixID: UUID, for sessionID: UUID) {
+        guard let i = sessions.firstIndex(where: { $0.id == sessionID }), var m = sessions[i].meeting,
+              let mix = m.mixes.first(where: { $0.id == mixID }) else { return }
+        if let url = mixURL(for: sessions[i], fileName: mix.fileName) {
+            try? FileManager.default.removeItem(at: url)
+        }
+        m.mixes.removeAll { $0.id == mixID }
+        if m.defaultMixID == mixID { m.defaultMixID = m.mixes.first?.id }
+        sessions[i].meeting = m
+        scheduleSave()
+        writeManifest(for: sessions[i])
     }
 
     func appendTranscript(_ version: TranscriptVersion, to sessionID: UUID) {

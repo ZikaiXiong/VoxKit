@@ -33,6 +33,7 @@ enum CleanupSettings {
     static func isExpired(_ session: Session, now: Date,
                           thresholdSeconds: TimeInterval, deleteAfterDays: Int) -> Bool {
         guard !session.pinned else { return false }
+        guard session.meeting == nil else { return false }   // multi-track meetings are never auto-deleted
         guard session.titleState != .aiNamed else { return false }
         guard session.duration < thresholdSeconds else { return false }
         let cutoff = now.addingTimeInterval(-Double(deleteAfterDays) * 86_400)

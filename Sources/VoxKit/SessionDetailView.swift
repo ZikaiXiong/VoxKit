@@ -30,7 +30,11 @@ private struct DetailContent: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             header
-            PlayerBar(url: store.audioURL(for: live))
+            if live.meeting != nil {
+                MeetingPanel(session: live, state: state, store: store)
+            } else {
+                PlayerBar(url: store.audioURL(for: live))
+            }
 
             if let version {
                 versionBar(version)
@@ -48,7 +52,7 @@ private struct DetailContent: View {
                 }
                 .frame(maxWidth: .infinity)
                 Spacer()
-            } else {
+            } else if live.meeting == nil {
                 Spacer()
                 VStack(spacing: 12) {
                     Text(L.t("This recording has no transcript yet", "这条录音还没有转写结果"))
@@ -118,7 +122,7 @@ private struct DetailContent: View {
                 set: { store.setCurrentTranscript(sessionID: session.id, transcriptID: $0) }
             )) {
                 ForEach(live.transcripts) { v in
-                    Text("\(Providers.by(v.providerID).displayName) · \(v.model == "on-device" ? L.t("on-device", "本机") : v.model)")
+                    Text("\(v.source.map { "\($0) · " } ?? "")\(Providers.by(v.providerID).displayName) · \(v.model == "on-device" ? L.t("on-device", "本机") : v.model)")
                         .tag(v.id)
                 }
             }
@@ -143,7 +147,10 @@ private struct DetailContent: View {
                 }
             } else {
                 aiCorrectButton(version)
-                retranscribeMenu(label: L.t("Redo", "重转"))
+                // Meetings re-transcribe from the track manager above, not here
+                if live.meeting == nil {
+                    retranscribeMenu(label: L.t("Redo", "重转"))
+                }
             }
         }
     }

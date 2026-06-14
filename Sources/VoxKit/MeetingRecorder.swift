@@ -45,6 +45,9 @@ final class MeetingRecorder: ObservableObject {
         for source in sources {
             let fileName = Self.safeFileName(for: source, existing: newLanes.map(\.fileName))
             let lane = Lane(source: source, fileName: fileName)
+            // Catch the async silent-start failure (watchdog gave up) too, not just
+            // synchronous open errors — otherwise a dead source is saved as a silent track.
+            lane.recorder.onStartupFailure = { [weak lane] in lane?.failed = true }
             let url = tracksDir.appendingPathComponent(fileName)
             do {
                 let device = source.deviceUID.isEmpty ? nil : AudioDeviceManager.shared.resolve(uid: source.deviceUID)
