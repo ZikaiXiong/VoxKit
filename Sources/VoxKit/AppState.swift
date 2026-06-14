@@ -85,9 +85,18 @@ final class AppState: ObservableObject, @unchecked Sendable {
 
     let store = Store()
     let recorder = AudioRecorder()
+    let meetingRecorder = MeetingRecorder()
     let service = TranscriptionService()
     private let live = AppleLiveRecognizer()
     private var usingLive = false
+
+    // Multi-track meeting recording
+    /// Selected sources for the next meeting (device UIDs; "" = system default mic)
+    @Published var meetingSelection: Set<String> = [""]
+    /// Per-source custom labels (device UID → name)
+    @Published var meetingNames: [String: String] = [:]
+    private(set) var isMeetingRecording = false
+    private var pendingMeetingFolder: String?
     /// Provider/model captured at recording start (per-mode selection)
     private(set) var activeProvider: Provider = Providers.appleLocal
     private var activeModel = ""
@@ -243,6 +252,11 @@ final class AppState: ObservableObject, @unchecked Sendable {
                                "未获得麦克风权限：请在「系统设置 → 隐私与安全性 → 麦克风」中允许「声记」。")
             return
         }
+        // Multi-track meeting recording takes a separate path
+        if mode == .meeting {
+            await startMeeting()
+            return
+        }
         // Snapshot the mode's own provider/model — the picker may change mid-recording
         let provider = provider(for: mode)
         if provider.needsKey && !Keychain.has(account: provider.id) {
@@ -290,7 +304,93 @@ final class AppState: ObservableObject, @unchecked Sendable {
         return false
     }
 
+    // MARK: Meeting sources
+
+    static func systemDefaultSource() -> AudioSource {
+        AudioSource(displayName: L.t("System Default Mic", "系统默认麦克风"),
+                    kind: .microphone, deviceUID: "", channels: 1, sampleRate: 16000)
+    }
+
+    /// All selectable sources: the system default plus every CoreAudio input device.
+    func availableMeetingSources() -> [AudioSource] {
+        var list = [Self.systemDefaultSource()]
+        for d in AudioDeviceManager.shared.devices {
+            let kind: AudioSource.Kind = AudioSource.looksLikeLoopback(name: d.name) ? .systemLoopback : .microphone
+            list.append(AudioSource(displayName: d.name, kind: kind, deviceUID: d.id,
+                                    channels: 1, sampleRate: 16000))
+        }
+        return list
+    }
+
+    /// The sources the user has ticked, with any custom labels applied.
+    func selectedMeetingSources() -> [AudioSource] {
+        availableMeetingSources()
+            .filter { meetingSelection.contains($0.deviceUID) }
+            .map { source in
+                var s = source
+                if let name = meetingNames[source.deviceUID], !name.isEmpty { s.displayName = name }
+                return s
+            }
+    }
+
+    private func startMeeting() async {
+        var sources = selectedMeetingSources()
+        if sources.isEmpty { sources = [Self.systemDefaultSource()] }
+
+        let folderName = store.createMeetingFolder()
+        let tracksDir = store.meetingTracksDir(folderName: folderName)
+        do {
+            try meetingRecorder.start(sources: sources, tracksDir: tracksDir)
+        } catch {
+            try? FileManager.default.removeItem(at: store.audioDir.appendingPathComponent(folderName))
+            errorMessage = L.t("Failed to start the meeting recording: ", "会议录音启动失败：") + error.localizedDescription
+            return
+        }
+        pendingMeetingFolder = folderName
+        isMeetingRecording = true
+        activeMode = .meeting
+        phase = .recording
+    }
+
+    private func stopMeeting() {
+        guard let folderName = pendingMeetingFolder else { isMeetingRecording = false; phase = .idle; return }
+        pendingMeetingFolder = nil
+        isMeetingRecording = false
+        let (tracks, warnings, duration) = meetingRecorder.stop()
+
+        guard duration > 0.4, !tracks.isEmpty else {
+            try? FileManager.default.removeItem(at: store.audioDir.appendingPathComponent(folderName))
+            phase = .idle
+            errorMessage = warnings.isEmpty
+                ? L.t("Too short, cancelled", "录音太短，已取消")
+                : warnings.joined(separator: "\n")
+            return
+        }
+
+        var meeting = MeetingData(folderName: folderName)
+        meeting.tracks = tracks
+        meeting.sampleRate = 16000
+        meeting.warnings = warnings
+        var session = Session(title: Session.autoTitle(mode: .meeting), mode: .meeting,
+                              duration: duration, audioFileName: "", language: language.rawValue)
+        session.meeting = meeting
+        store.add(session)
+        store.writeManifest(for: session)
+
+        selectedSessionID = session.id
+        selectedPage = .history
+        phase = .idle
+        if !warnings.isEmpty {
+            errorMessage = L.t("Meeting saved with warnings:\n", "会议已保存，但有提示：\n") + warnings.joined(separator: "\n")
+        }
+    }
+
     func pauseOrResume() {
+        if isMeetingRecording {
+            if phase == .recording { meetingRecorder.pause(); phase = .paused }
+            else if phase == .paused { meetingRecorder.resume(); phase = .recording }
+            return
+        }
         if phase == .recording {
             recorder.pause()
             phase = .paused
@@ -302,6 +402,16 @@ final class AppState: ObservableObject, @unchecked Sendable {
 
     func cancelRecording() {
         guard isRecording else { return }
+        if isMeetingRecording {
+            isMeetingRecording = false
+            meetingRecorder.cancel()
+            if let folderName = pendingMeetingFolder {
+                try? FileManager.default.removeItem(at: store.audioDir.appendingPathComponent(folderName))
+                pendingMeetingFolder = nil
+            }
+            phase = .idle
+            return
+        }
         recorder.cancel()
         live.cancel()
         usingLive = false
@@ -312,6 +422,11 @@ final class AppState: ObservableObject, @unchecked Sendable {
 
     func stopAndFinish() async {
         guard isRecording else { return }
+        if isMeetingRecording {
+            phase = .processing
+            stopMeeting()
+            return
+        }
         let mode = activeMode
         phase = .processing
         let duration = recorder.elapsed

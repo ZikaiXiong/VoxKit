@@ -154,6 +154,11 @@ final class Store: ObservableObject {
         mixesDir(for: session)?.appendingPathComponent(fileName)
     }
 
+    /// Tracks directory for a folder name (used during recording, before a Session exists).
+    func meetingTracksDir(folderName: String) -> URL {
+        audioDir.appendingPathComponent(folderName, isDirectory: true).appendingPathComponent("tracks", isDirectory: true)
+    }
+
     /// Creates `Audio/<date>_<id>/{tracks,mixes}/` and returns the folder name.
     func createMeetingFolder() -> String {
         let f = DateFormatter()

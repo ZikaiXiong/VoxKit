@@ -5,7 +5,7 @@ struct RecordView: View {
 
     var body: some View {
         RecordContent(state: state, recorder: state.recorder, service: state.service,
-                      audioDevices: AudioDeviceManager.shared)
+                      audioDevices: AudioDeviceManager.shared, meetingRecorder: state.meetingRecorder)
     }
 }
 
@@ -14,6 +14,7 @@ private struct RecordContent: View {
     @ObservedObject var recorder: AudioRecorder
     @ObservedObject var service: TranscriptionService
     @ObservedObject var audioDevices: AudioDeviceManager
+    @ObservedObject var meetingRecorder: MeetingRecorder
     @State private var pulse = false
 
     private var busyRecording: Bool { state.phase == .recording || state.phase == .paused }
@@ -37,13 +38,16 @@ private struct RecordContent: View {
             VStack(spacing: 22) {
                 recordButton
 
-                Text(Format.mmss(recorder.elapsed))
+                Text(Format.mmss(state.uiMode == .meeting ? meetingRecorder.elapsed : recorder.elapsed))
                     .font(.system(size: 34, weight: .light).monospacedDigit())
                     .foregroundStyle(busyRecording ? .primary : .tertiary)
 
-                LevelMeter(level: busyRecording && state.phase == .recording ? recorder.level : 0)
-
-                statusLine
+                if state.uiMode == .meeting {
+                    meetingPanel
+                } else {
+                    LevelMeter(level: busyRecording && state.phase == .recording ? recorder.level : 0)
+                    statusLine
+                }
 
                 if busyRecording && state.activeMode == .meeting {
                     meetingControls
@@ -140,6 +144,24 @@ private struct RecordContent: View {
         }
     }
 
+    // MARK: Meeting panel (multi-track)
+
+    @ViewBuilder
+    private var meetingPanel: some View {
+        if busyRecording {
+            VStack(spacing: 8) {
+                ForEach(meetingRecorder.lanes) { lane in
+                    LaneMeterRow(recorder: lane.recorder, name: lane.source.displayName,
+                                 kind: lane.source.kind, failed: lane.failed,
+                                 active: state.phase == .recording)
+                }
+            }
+            .frame(maxWidth: 440)
+        } else {
+            MeetingSetupView(state: state)
+        }
+    }
+
     private var meetingControls: some View {
         HStack(spacing: 14) {
             Button {
@@ -165,23 +187,26 @@ private struct RecordContent: View {
     private var bottomBar: some View {
         Card {
             VStack(spacing: 10) {
-                HStack(spacing: 18) {
-                    // Microphone picker (prominent; hot-plug aware)
-                    Picker(selection: $state.micUID) {
-                        Label(L.t("System Default", "系统默认"), systemImage: "mic").tag("")
-                        ForEach(audioDevices.devices) { d in
-                            Text(d.name).tag(d.id)
+                // Single-mic picker is hidden in Meeting mode (sources chosen above)
+                if state.uiMode != .meeting {
+                    HStack(spacing: 18) {
+                        // Microphone picker (prominent; hot-plug aware)
+                        Picker(selection: $state.micUID) {
+                            Label(L.t("System Default", "系统默认"), systemImage: "mic").tag("")
+                            ForEach(audioDevices.devices) { d in
+                                Text(d.name).tag(d.id)
+                            }
+                        } label: {
+                            Label(L.t("Microphone", "麦克风"), systemImage: "mic.fill")
                         }
-                    } label: {
-                        Label(L.t("Microphone", "麦克风"), systemImage: "mic.fill")
+                        .frame(maxWidth: 320)
+
+                        Spacer()
+
+                        keyStatus
                     }
-                    .frame(maxWidth: 320)
-
-                    Spacer()
-
-                    keyStatus
+                    Divider()
                 }
-                Divider()
                 HStack(spacing: 18) {
                     Picker(L.t("Service", "服务"), selection: state.providerBinding) {
                         ForEach(Providers.all) { p in
@@ -237,6 +262,103 @@ private struct RecordContent: View {
             }
         } else {
             TagChip(text: L.t("Offline · Free", "离线 · 免费"), color: .blue)
+        }
+    }
+}
+
+// MARK: - Meeting source setup (before recording)
+
+private struct MeetingSetupView: View {
+    @ObservedObject var state: AppState
+    @ObservedObject private var audioDevices = AudioDeviceManager.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 6) {
+                Image(systemName: "person.2.fill").foregroundStyle(.secondary)
+                Text(L.t("Records local meeting audio — make sure everyone consents before recording.",
+                         "本工具录制本地会议音频，录音前请确保所有参与者知情同意。"))
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Divider()
+            ForEach(state.availableMeetingSources()) { source in
+                MeetingSourceRow(state: state, source: source)
+            }
+            Text(L.t("To capture system / meeting-app audio, install a loopback device (e.g. BlackHole) and select it here.",
+                     "若要录制系统/会议软件的声音，请安装一个回环音频设备（如 BlackHole）并在此选择它。"))
+                .font(.caption2).foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(width: 470, alignment: .leading)
+        .padding(.vertical, 4)
+    }
+}
+
+private struct MeetingSourceRow: View {
+    @ObservedObject var state: AppState
+    let source: AudioSource
+
+    private var isSelected: Bool { state.meetingSelection.contains(source.deviceUID) }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Toggle("", isOn: Binding(
+                get: { isSelected },
+                set: { on in
+                    if on { state.meetingSelection.insert(source.deviceUID) }
+                    else { state.meetingSelection.remove(source.deviceUID) }
+                }
+            ))
+            .labelsHidden()
+            .toggleStyle(.checkbox)
+
+            Image(systemName: source.kind == .systemLoopback ? "speaker.wave.2.fill" : "mic.fill")
+                .foregroundStyle(source.kind == .systemLoopback ? Color.purple : Color.secondary)
+                .frame(width: 16)
+
+            if isSelected {
+                TextField(source.displayName, text: Binding(
+                    get: { state.meetingNames[source.deviceUID] ?? source.displayName },
+                    set: { state.meetingNames[source.deviceUID] = $0 }
+                ))
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 220)
+            } else {
+                Text(source.displayName).foregroundStyle(.secondary).lineLimit(1)
+            }
+
+            if source.kind == .systemLoopback {
+                TagChip(text: L.t("loopback", "回环"), color: .purple)
+            }
+            Spacer()
+        }
+    }
+}
+
+// MARK: - Per-track level meter (during recording)
+
+private struct LaneMeterRow: View {
+    @ObservedObject var recorder: AudioRecorder
+    let name: String
+    let kind: AudioSource.Kind
+    let failed: Bool
+    let active: Bool
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: failed ? "exclamationmark.triangle.fill"
+                  : (kind == .systemLoopback ? "speaker.wave.2.fill" : "mic.fill"))
+                .foregroundStyle(failed ? Color.orange : Color.secondary)
+                .frame(width: 18)
+            Text(name).font(.callout).lineLimit(1).frame(width: 150, alignment: .leading)
+            if failed {
+                Text(L.t("could not open", "无法打开")).font(.caption).foregroundStyle(.orange)
+            } else {
+                LevelMeter(level: active ? recorder.level : 0, barCount: 15,
+                           maxBarHeight: 22, minBarHeight: 3)
+            }
+            Spacer()
         }
     }
 }
