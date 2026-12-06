@@ -28,6 +28,10 @@ for lproj in Resources/*.lproj; do
   [ -d "$lproj" ] && cp -R "$lproj" "$APP/Contents/Resources/"
 done
 
+# Drop extended attributes before signing. Cloud-sync tools tag files with
+# their local path, and that must not end up in a published archive.
+xattr -cr "$APP"
+
 # Signing: ad-hoc by default; export SIGN_ID to sign properly with a Developer ID
 #   SIGN_ID="Developer ID Application: Your Name (TEAMID)" ./build.sh --zip
 if [ -n "${SIGN_ID:-}" ]; then
@@ -44,6 +48,8 @@ echo "   First run: open \"$PWD/$APP\" (macOS will ask for microphone/speech per
 if [[ "${1:-}" == "--zip" ]]; then
   VERSION=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" Resources/Info.plist)
   ZIP="dist/VoxKit-${VERSION}.zip"
-  ditto -c -k --keepParent "$APP" "$ZIP"
+  # No resource forks or extended attributes: the archive holds only the
+  # bundle's own files, so it also survives extraction with plain `unzip`
+  ditto -c -k --norsrc --noextattr --keepParent "$APP" "$ZIP"
   echo "📦 Distributable: $PWD/$ZIP"
 fi
