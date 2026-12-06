@@ -16,6 +16,9 @@ private struct SpeakContent: View {
 
     @State private var text = ""
     @State private var isGenerating = false
+    /// Chunk progress while a long text is generated in parts (done, total)
+    @State private var genProgress: (done: Int, total: Int)?
+    @State private var generateTask: Task<Void, Never>?
     @State private var toast: String?
     @StateObject private var player = PlayerController()
     @State private var playingItemID: UUID?
@@ -43,6 +46,10 @@ private struct SpeakContent: View {
                     .transition(.opacity)
             }
         }
+        .onAppear {
+            // A service that no longer exists falls back to the system voice
+            if !TTSEngine.providerIDs.contains(providerID) { providerID = TTSEngine.systemID }
+        }
         .onDisappear { stopPlayback() }
     }
 
@@ -58,8 +65,7 @@ private struct SpeakContent: View {
                     .frame(minHeight: 110, maxHeight: 180)
                     .overlay(alignment: .topLeading) {
                         if text.isEmpty {
-                            Text(L.t("Type the text to turn into speech… (Chinese or English)",
-                                     "输入要转成语音的文字…（中英文皆可）"))
+                            Text(L.t("Text to speak", "输入要朗读的文字"))
                                 .foregroundStyle(.tertiary)
                                 .padding(.top, 8)
                                 .padding(.leading, 5)
@@ -67,10 +73,7 @@ private struct SpeakContent: View {
                         }
                     }
                 HStack {
-                    Text(L.t("\(text.count) chars", "\(text.count) 字"))
-                        .font(.caption)
-                        .foregroundStyle(text.count > TTSEngine.maxInputLength && providerID != TTSEngine.systemID
-                                         ? AnyShapeStyle(.orange) : AnyShapeStyle(.tertiary))
+                    charCountFooter
                     Spacer()
                     if !text.isEmpty {
                         Button(L.t("Clear", "清空")) { text = "" }
@@ -79,6 +82,12 @@ private struct SpeakContent: View {
                 }
             }
         }
+    }
+
+    private var charCountFooter: some View {
+        Text(L.t("\(text.count) chars", "\(text.count) 字"))
+            .font(.caption)
+            .foregroundStyle(.tertiary)
     }
 
     // MARK: Options
@@ -95,8 +104,6 @@ private struct SpeakContent: View {
                     .fixedSize()
 
                     voiceControl
-
-                    ModelGuideButton(kind: .tts)
 
                     Spacer()
 
@@ -181,55 +188,72 @@ private struct SpeakContent: View {
                 set: { UserDefaults.standard.set($0, forKey: "tts.model.\(providerID)") })
     }
 
+    /// Shown only when something is missing
     @ViewBuilder
     private var keyStatus: some View {
-        if TTSEngine.needsKey(providerID) {
-            if Keychain.has(account: providerID) {
-                TagChip(text: L.t("Key configured", "密钥已配置"), color: .green)
-            } else {
-                Button {
-                    state.selectedPage = .settings
-                } label: {
-                    TagChip(text: L.t("No API key — click to set up", "缺少 API Key，点此配置"), color: .orange)
-                }
-                .buttonStyle(.plain)
+        if TTSEngine.needsKey(providerID), !Keychain.has(account: providerID) {
+            Button {
+                state.selectedPage = .settings
+            } label: {
+                TagChip(text: L.t("No API key — click to set up", "缺少 API Key，点此配置"), color: .orange)
             }
-        } else {
-            TagChip(text: L.t("Offline · Free", "离线 · 免费"), color: .blue)
+            .buttonStyle(.plain)
         }
     }
 
     private var generateButton: some View {
-        Button {
-            generate()
-        } label: {
-            HStack(spacing: 6) {
-                if isGenerating {
-                    ProgressView().controlSize(.small)
-                } else {
-                    Image(systemName: "waveform.badge.plus")
-                }
-                Text(isGenerating ? L.t("Generating…", "生成中…") : L.t("Generate", "生成语音"))
-                    .fontWeight(.medium)
+        HStack(spacing: 8) {
+            if isGenerating {
+                Button(L.t("Cancel", "取消")) { generateTask?.cancel() }
             }
-            .frame(minWidth: 110)
+            Button {
+                generate()
+            } label: {
+                HStack(spacing: 6) {
+                    if isGenerating {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "waveform.badge.plus")
+                    }
+                    Text(generatingLabel)
+                        .fontWeight(.medium)
+                }
+                .frame(minWidth: 110)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(Color(red: 0.32, green: 0.36, blue: 0.95))
+            .disabled(isGenerating || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
-        .buttonStyle(.borderedProminent)
-        .tint(Color(red: 0.32, green: 0.36, blue: 0.95))
-        .disabled(isGenerating || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    }
+
+    private var generatingLabel: String {
+        guard isGenerating else { return L.t("Generate", "生成语音") }
+        guard let p = genProgress, p.total > 1 else { return L.t("Generating…", "生成中…") }
+        return p.done < p.total
+            ? L.t("Part \(p.done + 1)/\(p.total)…", "第 \(p.done + 1)/\(p.total) 段…")
+            : L.t("Merging…", "合并中…")
     }
 
     private func generate() {
         let input = text
         isGenerating = true
-        Task {
-            defer { isGenerating = false }
+        genProgress = nil
+        generateTask = Task {
+            defer {
+                isGenerating = false
+                genProgress = nil
+                generateTask = nil
+            }
             do {
                 let item = try await TTSEngine.generate(text: input, providerID: providerID,
-                                                        speed: speed, into: store.speechDir)
+                                                        speed: speed, into: store.speechDir) { done, total in
+                    Task { @MainActor in genProgress = (done, total) }
+                }
                 store.addSpeech(item)
                 showToast(L.t("Generated & saved (\(Format.mmss(item.duration)))", "已生成并保存（\(Format.mmss(item.duration))）"))
                 if autoSpeak { play(item) }
+            } catch is CancellationError {
+                showToast(L.t("Cancelled", "已取消"))
             } catch {
                 state.errorMessage = L.t("Speech generation failed: ", "语音生成失败：") + error.localizedDescription
             }
@@ -252,12 +276,12 @@ private struct SpeakContent: View {
                             Image(systemName: "folder")
                         }
                         .buttonStyle(.borderless)
-                        .help(L.t("Reveal all audio in Finder", "在访达中显示全部音频"))
+                        .help(L.t("Show in Finder", "在访达中显示"))
                     }
                 }
 
                 if store.speechItems.isEmpty {
-                    Text(L.t("Generated audio is saved here for replay or export.", "生成的语音会保存在这里，随时重听或导出。"))
+                    Text(L.t("None yet", "暂无"))
                         .captionStyle()
                         .padding(.vertical, 10)
                 } else {

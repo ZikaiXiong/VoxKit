@@ -14,10 +14,11 @@ enum AICorrector {
     static var autoEnabled: Bool { UserDefaults.standard.bool(forKey: "ai.auto") }
 
     static var providerID: String {
-        if let stored = UserDefaults.standard.string(forKey: "ai.provider"), !stored.isEmpty { return stored }
-        // Default: the fastest configured cloud model — Groq, then OpenAI, then SiliconFlow.
+        if let stored = UserDefaults.standard.string(forKey: "ai.provider"),
+           stored == appleID || Providers.cloud.contains(where: { $0.id == stored }) { return stored }
+        // Default: the fastest configured cloud model — Groq, then OpenAI.
         // On-device Apple Intelligence is the fallback (free but noticeably slower).
-        for pid in ["groq", "openai", "siliconflow"] where Keychain.has(account: pid) { return pid }
+        for pid in ["groq", "openai"] where Keychain.has(account: pid) { return pid }
         return appleID
     }
 
@@ -25,7 +26,6 @@ enum AICorrector {
         switch pid {
         case "openai": return "gpt-4o-mini"
         case "groq": return "llama-3.3-70b-versatile"
-        case "siliconflow": return "Qwen/Qwen2.5-7B-Instruct"
         default: return ""
         }
     }
@@ -50,12 +50,6 @@ enum AICorrector {
         return Keychain.has(account: providerID) && !model(for: providerID).isEmpty
     }
 
-    static var configuredLabel: String {
-        providerID == appleID
-            ? L.t("Apple Intelligence (on-device)", "Apple 智能（本机）")
-            : "\(Providers.by(providerID).displayName) · \(model(for: providerID))"
-    }
-
     // MARK: Correction entry point
 
     /// Result of a correction pass. Rejected/failed chunks fall back to their original text
@@ -71,8 +65,7 @@ enum AICorrector {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return Outcome(text: text) }
         guard isConfigured else {
-            throw VoxError.message(L.t("AI correction is not configured. See Settings → AI Correction.",
-                                       "AI 修正还没有配置，请到「设置 → AI 修正」选择模型。"))
+            throw VoxError.message(L.t("AI Cleanup isn't set up yet — choose a model in Settings.", "AI 清理还没有配置，请到「设置」选择模型。"))
         }
         let system = systemPrompt(language: language, lexicon: lexicon)
         let chunks = split(trimmed, maxLength: providerID == appleID ? 1500 : 2600)
@@ -263,7 +256,7 @@ enum AICorrector {
         var t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if let firstLine = t.split(separator: "\n").first { t = String(firstLine) }
         t = t.trimmingCharacters(in: CharacterSet(charactersIn: "\"'“”「」『』 .。"))
-        // Drop a leading "Title:" / "标题：" prefix if the model added one
+        // Drop a leading "Title:" prefix (English or Chinese) if the model added one
         for prefix in ["Title:", "title:", "标题:", "标题："] where t.hasPrefix(prefix) {
             t = String(t.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
         }

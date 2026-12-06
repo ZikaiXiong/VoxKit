@@ -28,12 +28,14 @@ final class SystemAudioBackend: NSObject, LaneBackend, SCStreamOutput, SCStreamD
     private var url: URL?
     private var paused = false
     private var stopping = false
+    private var gotAudio = false
     private var _level: Float = 0
     private var _peak: Float = 0
 
     var currentLevel: Float { ioLock.lock(); defer { ioLock.unlock() }; return _level }
     var peakLevel: Float { ioLock.lock(); defer { ioLock.unlock() }; return _peak }
     var onStartupFailure: (() -> Void)?
+    var onInterrupted: (() -> Void)?
     var backendID: String { "screen_capture_kit" }
 
     private let outFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
@@ -77,6 +79,7 @@ final class SystemAudioBackend: NSObject, LaneBackend, SCStreamOutput, SCStreamD
         converter = nil
         lastInputFormat = nil
         stopping = false
+        gotAudio = false
         _level = 0
         _peak = 0
         paused = false
@@ -84,11 +87,14 @@ final class SystemAudioBackend: NSObject, LaneBackend, SCStreamOutput, SCStreamD
         self.url = url
 
         let stream = SCStream(filter: filter, configuration: config, delegate: self)
-        try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue)
         do {
+            // Both calls can throw — keep them in one do so either failure releases
+            // the open file and removes the empty WAV instead of leaking them.
+            try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue)
             try await stream.startCapture()
         } catch {
             ioLock.lock(); file = nil; ioLock.unlock()
+            try? FileManager.default.removeItem(at: url)
             throw VoxError.message(L.t("Could not start system-audio capture: ", "无法启动系统声音采集：") + error.localizedDescription)
         }
         self.stream = stream
@@ -130,10 +136,22 @@ final class SystemAudioBackend: NSObject, LaneBackend, SCStreamOutput, SCStreamD
     // MARK: SCStreamDelegate
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        ioLock.lock(); let isStopping = stopping; ioLock.unlock()
+        ioLock.lock(); let isStopping = stopping; let hadAudio = gotAudio; ioLock.unlock()
         if isStopping { return }                                   // our own teardown
         if (error as NSError).code == Self.userStoppedCode { return }  // user pressed Stop Sharing
-        DispatchQueue.main.async { self.onStartupFailure?() }
+        if hadAudio {
+            // Mid-recording death: finalize the WAV so the audio captured so far
+            // stays playable, and report an interruption (partial track kept)
+            // instead of a startup failure (track dropped).
+            ioLock.lock()
+            stopping = true
+            file = nil
+            converter = nil
+            ioLock.unlock()
+            DispatchQueue.main.async { (self.onInterrupted ?? self.onStartupFailure)?() }
+        } else {
+            DispatchQueue.main.async { self.onStartupFailure?() }
+        }
     }
 
     // MARK: SCStreamOutput (audio samples on `queue`)
@@ -157,7 +175,9 @@ final class SystemAudioBackend: NSObject, LaneBackend, SCStreamOutput, SCStreamD
     private func write(_ inBuf: AVAudioPCMBuffer) {
         ioLock.lock()
         defer { ioLock.unlock() }
-        guard !stopping, !paused, let _ = file else { return }
+        guard !stopping, file != nil else { return }
+        gotAudio = true      // audio is flowing (even while paused) — an unexpected stop is now an interruption, not a startup failure
+        guard !paused else { return }
 
         // Level meter (RMS → dB → 0…1), same mapping as the mic recorder
         if let ch = inBuf.floatChannelData?[0] {

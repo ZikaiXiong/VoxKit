@@ -2,6 +2,19 @@ import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
 
+/// Reveals an item in Finder: a folder is opened (its contents shown); a file is
+/// revealed and selected inside its folder. `selectFile(nil, …)` proved unreliable
+/// for folders (it only activated Finder), so directories use `open` instead.
+func revealInFinder(_ url: URL) {
+    var isDir: ObjCBool = false
+    let exists = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
+    if exists && isDir.boolValue {
+        _ = NSWorkspace.shared.open(url)                          // open the folder, show its contents
+    } else {
+        NSWorkspace.shared.activateFileViewerSelecting([url])     // reveal the file, selected
+    }
+}
+
 struct HistoryView: View {
     @EnvironmentObject var state: AppState
 
@@ -40,7 +53,6 @@ private struct HistoryContent: View {
                     }
                     if state.importingCount > 0 {
                         ProgressView().controlSize(.small)
-                            .help(L.t("Importing audio…", "正在导入音频…"))
                     }
                     Button {
                         importAudio()
@@ -48,7 +60,7 @@ private struct HistoryContent: View {
                         Image(systemName: "square.and.arrow.down")
                     }
                     .buttonStyle(.borderless)
-                    .help(L.t("Import audio files (or just drop them on the window)", "导入音频文件转写（也可以直接拖进窗口）"))
+                    .help(L.t("Import audio", "导入音频"))
                 }
                 .padding(10)
 
@@ -58,6 +70,13 @@ private struct HistoryContent: View {
                     ForEach(filtered) { session in
                         SessionRow(session: session, progress: service.progress[session.id])
                             .contextMenu {
+                                if let url = store.revealURL(for: session) {
+                                    Button {
+                                        revealInFinder(url)
+                                    } label: {
+                                        Label(L.t("Show in Finder", "在访达中显示"), systemImage: "folder")
+                                    }
+                                }
                                 Button {
                                     store.togglePin(session.id)
                                 } label: {
@@ -104,7 +123,7 @@ private struct HistoryContent: View {
 
     private func importAudio() {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.wav, .mp3, .mpeg4Audio, .aiff, UTType(filenameExtension: "flac") ?? .audio]
+        panel.allowedContentTypes = AudioChunker.importableExtensions.compactMap { UTType(filenameExtension: $0) }
         panel.allowsMultipleSelection = true
         panel.message = L.t("Choose audio files to transcribe (converted and added to the library)",
                             "选择要转写的音频文件（自动转换格式并加入资料库）")
@@ -144,7 +163,6 @@ private struct SessionRow: View {
                 TagChip(text: session.mode.label, color: session.mode == .quick ? .blue : .purple)
                 if let v = session.current {
                     TagChip(text: v.model == "on-device" ? L.t("On-device", "本机") : v.model)
-                    if v.hasCorrection { TagChip(text: L.t("Corrected", "已修正"), color: .green) }
                 }
                 Spacer()
                 Text("\(Format.shortDate(session.date)) · \(Format.mmss(session.duration))")

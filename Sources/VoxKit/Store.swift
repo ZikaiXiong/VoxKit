@@ -36,8 +36,8 @@ final class Store: ObservableObject {
         if let data = try? Data(contentsOf: lexiconFile),
            let decoded = try? JSONDecoder().decode(LexiconData.self, from: data) {
             lexicon = decoded
-            migrateLegacyRules(from: data)
         }
+        cleanUpLexiconOnce()
         if let data = try? Data(contentsOf: speechFile),
            let decoded = try? JSONDecoder().decode([SpeechItem].self, from: data) {
             speechItems = decoded
@@ -65,21 +65,19 @@ final class Store: ObservableObject {
         return salvaged
     }
 
-    /// One-time migration: the old correction-rule system stored wrong→right
-    /// pairs; the "right" sides that look like words are folded into hotwords.
-    private func migrateLegacyRules(from data: Data) {
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let rules = json["rules"] as? [[String: Any]], !rules.isEmpty else { return }
-        var added = false
-        for rule in rules {
-            guard (rule["enabled"] as? Bool) ?? true,
-                  let replacement = rule["replacement"] as? String,
-                  Learner.isVocabularyWord(replacement),
-                  !lexicon.hotwords.contains(replacement) else { continue }
-            lexicon.hotwords.append(replacement)
-            added = true
+    /// One-time lexicon wash. Earlier learners promoted diff fragments, stopwords
+    /// and whole Chinese clauses to hotwords, and that junk went into every
+    /// transcription prompt. Re-filters the list and flips it to newest-first,
+    /// the order the prompt builder relies on.
+    private func cleanUpLexiconOnce() {
+        let flag = "lexicon.cleanup.v2"
+        guard !UserDefaults.standard.bool(forKey: flag) else { return }
+        let cleaned = Array(Learner.cleanedHotwords(lexicon.hotwords).reversed())
+        if cleaned != lexicon.hotwords {
+            lexicon.hotwords = cleaned
+            scheduleSave()
         }
-        if added { scheduleSave() }   // the rewrite drops the legacy "rules" key
+        UserDefaults.standard.set(true, forKey: flag)
     }
 
     func scheduleSave() {
@@ -174,6 +172,17 @@ final class Store: ObservableObject {
         mixesDir(for: session)?.appendingPathComponent(fileName)
     }
 
+    /// On-disk location to reveal in Finder: the meeting folder (a directory) for
+    /// multi-track recordings, otherwise the single audio file. nil if nothing
+    /// exists on disk (e.g. the audio was trashed).
+    func revealURL(for session: Session) -> URL? {
+        if let folder = meetingFolder(for: session), FileManager.default.fileExists(atPath: folder.path) {
+            return folder
+        }
+        let file = audioURL(for: session)
+        return FileManager.default.fileExists(atPath: file.path) ? file : nil
+    }
+
     /// Tracks directory for a folder name (used during recording, before a Session exists).
     func meetingTracksDir(folderName: String) -> URL {
         audioDir.appendingPathComponent(folderName, isDirectory: true).appendingPathComponent("tracks", isDirectory: true)
@@ -202,21 +211,6 @@ final class Store: ObservableObject {
         if let data = try? enc.encode(manifest) {
             try? data.write(to: folder.appendingPathComponent("manifest.json"), options: .atomic)
         }
-    }
-
-    /// The audio a session transcribes/plays by default: the default mix, or the
-    /// single track for a one-source meeting, or the flat file for classic recordings.
-    func primaryAudioURL(for session: Session) -> URL? {
-        if let meeting = session.meeting {
-            if let mixID = meeting.defaultMixID, let mix = meeting.mixes.first(where: { $0.id == mixID }) {
-                return mixURL(for: session, fileName: mix.fileName)
-            }
-            if meeting.tracks.count == 1 {
-                return trackURL(for: session, fileName: meeting.tracks[0].fileName)
-            }
-            return nil   // multiple tracks, no mix yet — the user must pick one
-        }
-        return session.audioFileName.isEmpty ? nil : audioURL(for: session)
     }
 
     func appendMix(_ mix: Mix, to sessionID: UUID) {
@@ -252,7 +246,13 @@ final class Store: ObservableObject {
     func appendTranscript(_ version: TranscriptVersion, to sessionID: UUID) {
         guard let i = sessions.firstIndex(where: { $0.id == sessionID }) else { return }
         sessions[i].transcripts.append(version)
-        sessions[i].currentTranscriptID = version.id
+        // Meeting transcripts are per-source (each shown under its own track/mix), so
+        // they must not hijack the session's single "current" pointer — that drives
+        // the classic single-file UI (History tag, auto-naming). Only classic
+        // recordings (no sourceID) set it.
+        if version.sourceID == nil {
+            sessions[i].currentTranscriptID = version.id
+        }
         scheduleSave()
     }
 
@@ -355,18 +355,25 @@ final class Store: ObservableObject {
     func learn(original: String, corrected: String) -> Int {
         let words = Learner.vocabularyFromCorrection(original: original, corrected: corrected)
         var added = 0
-        for word in words where !lexicon.hotwords.contains(word) {
-            lexicon.hotwords.append(word)
-            added += 1
+        for word in words.reversed() {
+            // Newest first; a re-learned word moves back to the front — the
+            // user just had to fix it again, so it matters right now
+            if let i = lexicon.hotwords.firstIndex(of: word) {
+                lexicon.hotwords.remove(at: i)
+            } else {
+                added += 1
+            }
+            lexicon.hotwords.insert(word, at: 0)
         }
-        if added > 0 { scheduleSave() }
+        if !words.isEmpty { scheduleSave() }
         return added
     }
 
     func addHotword(_ word: String) {
         let w = word.trimmingCharacters(in: .whitespaces)
-        guard !w.isEmpty, !lexicon.hotwords.contains(w) else { return }
-        lexicon.hotwords.append(w)
+        guard !w.isEmpty else { return }
+        lexicon.hotwords.removeAll { $0 == w }
+        lexicon.hotwords.insert(w, at: 0)   // newest first (see Learner.hotwordPrompt)
         scheduleSave()
     }
 

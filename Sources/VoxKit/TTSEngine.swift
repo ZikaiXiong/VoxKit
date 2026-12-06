@@ -1,12 +1,12 @@
 import Foundation
 import AVFoundation
 
-/// Text-to-speech: the system synthesizer (free, offline) or any OpenAI-compatible
-/// /audio/speech endpoint (OpenAI / Groq / SiliconFlow / custom). Cloud API keys are
-/// shared with transcription via the Keychain.
+/// Text-to-speech: the system synthesizer (free, offline), OpenAI, or any
+/// OpenAI-compatible /audio/speech endpoint. API keys are shared with
+/// transcription.
 enum TTSEngine {
     static let systemID = "system"
-    static let providerIDs = [systemID, "openai", "elevenlabs", "groq", "siliconflow", "custom"]
+    static let providerIDs = [systemID, "openai", "custom"]
 
     /// A selectable voice: `id` is the API value, `label` what the picker shows
     struct Voice: Identifiable, Hashable {
@@ -14,52 +14,25 @@ enum TTSEngine {
         let label: String
     }
 
-    /// Cloud endpoints reject very long inputs (OpenAI caps at 4096 chars)
-    static let maxInputLength = 4000
+    /// Characters per request (OpenAI rejects more than 4096). Longer text is
+    /// split at sentence boundaries, synthesized part by part and merged — the
+    /// user never has to split anything.
+    static let chunkLimit = 4000
 
     static func name(_ id: String) -> String {
-        id == systemID ? L.t("System Voice (Apple)", "系统语音 (Apple)") : Providers.by(id).displayName
+        id == systemID ? L.t("System Voice (Apple)", "系统语音 (Apple)") : Providers.displayName(forID: id)
     }
 
     static func needsKey(_ id: String) -> Bool { id != systemID }
 
-    /// Selectable models per provider — pickers everywhere, no typing
     static func models(_ id: String) -> [String] {
-        switch id {
-        case "openai": return ["gpt-4o-mini-tts", "tts-1", "tts-1-hd"]
-        case "elevenlabs": return ["eleven_multilingual_v2", "eleven_turbo_v2_5", "eleven_v3"]
-        case "groq": return ["playai-tts"]
-        case "siliconflow": return ["FunAudioLLM/CosyVoice2-0.5B", "fishaudio/fish-speech-1.5"]
-        default: return []
-        }
+        id == "openai" ? ["gpt-4o-mini-tts", "tts-1-hd"] : []
     }
 
-    /// Selectable voices per provider
     static func voices(_ id: String) -> [Voice] {
-        switch id {
-        case "openai":
-            return ["alloy", "ash", "ballad", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer"]
-                .map { Voice(id: $0, label: $0) }
-        case "elevenlabs":
-            // Stable premade voice IDs from the public ElevenLabs voice library
-            return [
-                Voice(id: "21m00Tcm4TlvDq8ikWAM", label: "Rachel"),
-                Voice(id: "EXAVITQu4vr4xnSDxMaL", label: "Sarah"),
-                Voice(id: "JBFqnCBsd6RMkjVDRZzb", label: "George"),
-                Voice(id: "pNInz6obpgDQGcFmaJgB", label: "Adam"),
-                Voice(id: "IKne3meq5aSn9XLyUdCD", label: "Charlie"),
-                Voice(id: "pFZP5JQG7iQjIQuC4Bku", label: "Lily"),
-            ]
-        case "groq":
-            return ["Fritz-PlayAI", "Arista-PlayAI", "Atlas-PlayAI", "Celeste-PlayAI", "Quinn-PlayAI", "Thunder-PlayAI"]
-                .map { Voice(id: $0, label: $0.replacingOccurrences(of: "-PlayAI", with: "")) }
-        case "siliconflow":
-            // Voice names; the request prepends the selected model ("model:name")
-            return ["anna", "bella", "benjamin", "charles", "claire", "david", "diana"]
-                .map { Voice(id: $0, label: $0) }
-        default:
-            return []
-        }
+        guard id == "openai" else { return [] }
+        return ["alloy", "ash", "ballad", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer"]
+            .map { Voice(id: $0, label: $0) }
     }
 
     static func defaultModel(_ id: String) -> String { models(id).first ?? "" }
@@ -92,31 +65,47 @@ enum TTSEngine {
 
     // MARK: Generation
 
-    /// Synthesizes `text` into an audio file in `directory` and returns the ready-to-store item.
-    static func generate(text: String, providerID: String, speed: Double, into directory: URL) async throws -> SpeechItem {
+    /// Synthesizes `text` into an audio file in `directory` and returns the
+    /// ready-to-store item. Text over the provider's per-request cap is split at
+    /// sentence boundaries, synthesized chunk by chunk (each retried once) and
+    /// merged into a single file. `onProgress(done, total)` reports chunk
+    /// progress on an arbitrary thread; it's only called when total > 1.
+    static func generate(text: String, providerID: String, speed: Double, into directory: URL,
+                         onProgress: (@Sendable (Int, Int) -> Void)? = nil) async throws -> SpeechItem {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw VoxError.message(L.t("Enter some text first", "请输入要朗读的文本"))
         }
-        guard providerID == systemID || trimmed.count <= maxInputLength else {
-            throw VoxError.message(L.t("Text too long (\(trimmed.count) chars): cloud TTS caps at ~\(maxInputLength) chars per request",
-                                       "文本过长（\(trimmed.count) 字）：云端语音单次最多约 \(maxInputLength) 字，请分段生成"))
-        }
 
         let model = model(for: providerID)
         let voice = voice(for: providerID)
-        let ext = providerID == systemID ? "caf" : "mp3"
-        let fileName = "\(UUID().uuidString).\(ext)"
-        let dest = directory.appendingPathComponent(fileName)
 
         var duration: TimeInterval = 0
+        let fileName: String
         if providerID == systemID {
-            duration = try await synthesizeSystem(text: trimmed, voiceID: voice, speed: speed, to: dest)
+            // The system synthesizer has no request cap — no splitting needed.
+            fileName = "\(UUID().uuidString).caf"
+            duration = try await synthesizeSystem(text: trimmed, voiceID: voice, speed: speed,
+                                                  to: directory.appendingPathComponent(fileName))
         } else {
-            let data = try await synthesizeCloud(text: trimmed, providerID: providerID, model: model, voice: voice, speed: speed)
-            try data.write(to: dest, options: .atomic)
-            if let f = try? AVAudioFile(forReading: dest), f.processingFormat.sampleRate > 0 {
-                duration = Double(f.length) / f.processingFormat.sampleRate
+            let parts = TTSChunker.split(trimmed, limit: chunkLimit)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            if parts.count <= 1 {
+                fileName = "\(UUID().uuidString).mp3"
+                let dest = directory.appendingPathComponent(fileName)
+                let data = try await synthesizeCloudChunk(text: parts.first ?? trimmed, providerID: providerID,
+                                                          model: model, voice: voice, speed: speed)
+                try data.write(to: dest, options: .atomic)
+                if let f = try? AVAudioFile(forReading: dest), f.processingFormat.sampleRate > 0 {
+                    duration = Double(f.length) / f.processingFormat.sampleRate
+                }
+            } else {
+                fileName = "\(UUID().uuidString).m4a"
+                duration = try await synthesizeCloudMerged(parts: parts, providerID: providerID,
+                                                           model: model, voice: voice, speed: speed,
+                                                           to: directory.appendingPathComponent(fileName),
+                                                           onProgress: onProgress)
             }
         }
 
@@ -182,13 +171,68 @@ enum TTSEngine {
         }
     }
 
+    // MARK: Cloud chunk orchestration
+
+    /// One cloud chunk with a single retry after a short pause (mirrors the
+    /// transcription pipeline). Cancellation is never retried.
+    private static func synthesizeCloudChunk(text: String, providerID: String, model: String,
+                                             voice: String, speed: Double) async throws -> Data {
+        do {
+            return try await synthesizeCloud(text: text, providerID: providerID, model: model, voice: voice, speed: speed)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let e as URLError where e.code == .cancelled {
+            throw CancellationError()
+        } catch {
+            try await Task.sleep(nanoseconds: 1_200_000_000)
+            return try await synthesizeCloud(text: text, providerID: providerID, model: model, voice: voice, speed: speed)
+        }
+    }
+
+    /// Multi-chunk path: synthesizes every part into a temp folder, then merges
+    /// them into a single `.m4a` at `dest`. Returns the merged duration.
+    private static func synthesizeCloudMerged(parts: [String], providerID: String, model: String,
+                                              voice: String, speed: Double, to dest: URL,
+                                              onProgress: (@Sendable (Int, Int) -> Void)?) async throws -> TimeInterval {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voxkit-tts-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        var chunkURLs: [URL] = []
+        for (index, part) in parts.enumerated() {
+            onProgress?(index, parts.count)
+            try Task.checkCancellation()
+            do {
+                let data = try await synthesizeCloudChunk(text: part, providerID: providerID, model: model,
+                                                          voice: voice, speed: speed)
+                let url = tmpDir.appendingPathComponent(String(format: "part-%03d.mp3", index))
+                try data.write(to: url, options: .atomic)
+                chunkURLs.append(url)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                throw VoxError.message(L.t("Part \(index + 1)/\(parts.count) failed: ",
+                                           "第 \(index + 1)/\(parts.count) 段生成失败：")
+                    + error.localizedDescription)
+            }
+        }
+        onProgress?(parts.count, parts.count)   // all parts done — merging now
+
+        do {
+            return try await Task.detached(priority: .userInitiated) {
+                try TTSChunker.mergeToM4A(chunkURLs: chunkURLs, into: dest)
+            }.value
+        } catch {
+            try? FileManager.default.removeItem(at: dest)
+            throw error
+        }
+    }
+
     // MARK: OpenAI-compatible /audio/speech
 
     private static func synthesizeCloud(text: String, providerID: String, model: String,
                                         voice: String, speed: Double) async throws -> Data {
-        if providerID == "elevenlabs" {
-            return try await ElevenLabsClient.synthesize(text: text, voiceID: voice, model: model)
-        }
         let provider = Providers.by(providerID)
         let base = ProviderConfig.baseURL(provider).trimmingCharacters(in: .whitespaces)
         guard !base.isEmpty,
@@ -208,12 +252,10 @@ enum TTSEngine {
         request.timeoutInterval = 300
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        // SiliconFlow expects "model:voiceName"
-        let voiceValue = providerID == "siliconflow" ? "\(model):\(voice)" : voice
         var payload: [String: Any] = [
             "model": model,
             "input": text,
-            "voice": voiceValue,
+            "voice": voice,
             "response_format": "mp3",
         ]
         if abs(speed - 1.0) > 0.01 { payload["speed"] = speed }

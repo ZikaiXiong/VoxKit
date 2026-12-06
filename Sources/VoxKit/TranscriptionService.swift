@@ -1,156 +1,196 @@
 import Foundation
 
-/// Transcription orchestration: auto-split → per-chunk transcription (with retry) → timestamped merge → optional AI proofread
+/// The transcription pipeline: split the audio (skipping long silences),
+/// transcribe the chunks in parallel, merge with timestamps, optionally clean up
+/// with AI.
 @MainActor
 final class TranscriptionService: ObservableObject {
     struct Progress: Equatable {
         var done: Int
         var total: Int
-        var label: String? = nil   // shown instead of counts when non-nil (e.g. "AI correcting…")
+        var label: String? = nil   // shown instead of the counts when set (e.g. "AI correcting…")
     }
 
     @Published var progress: [UUID: Progress] = [:]
 
     var isBusy: Bool { !progress.isEmpty }
 
-    static func effectiveAppleLang(_ language: LanguageChoice) -> String {
-        language == .auto
-            ? (UserDefaults.standard.string(forKey: "apple.lang") ?? "zh")
-            : language.rawValue
+    /// Apple's recognizer needs a concrete language; "Auto" means the interface language.
+    static func appleLanguage(_ language: LanguageChoice) -> String {
+        language == .auto ? L.lang : language.rawValue
+    }
+
+    /// Chunks are ten minutes. The exception is Apple's server-side recognizer
+    /// (used for languages without an on-device model), which stops after about
+    /// a minute per request.
+    private static func chunkSeconds(provider: Provider, language: LanguageChoice) -> Double {
+        if provider.id == "apple", !AppleSpeech.supportsOnDevice(lang: appleLanguage(language)) { return 55 }
+        return 600
     }
 
     @discardableResult
     func transcribe(session: Session, provider: Provider, model: String,
                     language: LanguageChoice, store: Store,
-                    audioURL: URL? = nil, sourceLabel: String? = nil) async -> TranscriptVersion? {
+                    audioURL: URL? = nil, sourceLabel: String? = nil, sourceID: String? = nil) async -> TranscriptVersion? {
         let audioURL = audioURL ?? store.audioURL(for: session)
-        progress[session.id] = Progress(done: 0, total: 0)
-        defer { progress[session.id] = nil }
+        let sessionID = session.id
+        progress[sessionID] = Progress(done: 0, total: 0)
+        defer { progress[sessionID] = nil }
 
         do {
-            // 1. Determine chunk length (duration/size limits vary by model)
-            var chunkSeconds = ProviderConfig.chunkSeconds(provider)
-            let preferOnDevice = (UserDefaults.standard.object(forKey: "apple.onDevice") as? Bool) ?? true
-            if provider.id == "apple" {
-                let lang = Self.effectiveAppleLang(language)
-                let onDevice = preferOnDevice && AppleSpeech.supportsOnDevice(lang: lang)
-                chunkSeconds = onDevice ? 600 : 55   // server-side recognition caps at ~1 minute per request
-            }
-
-            // 2. Split (file IO on a background thread)
-            let boostQuiet = (UserDefaults.standard.object(forKey: "boostQuiet") as? Bool) ?? true
+            // 1. Split off the main thread. Quiet recordings are amplified; long
+            //    silences are cut so they aren't uploaded and paid for.
+            let chunkSeconds = Self.chunkSeconds(provider: provider, language: language)
+            let skipSilence = (UserDefaults.standard.object(forKey: "skipSilence") as? Bool) ?? true
+            let compress = provider.compressesUploads
             let chunks = try await Task.detached(priority: .userInitiated) {
-                try AudioChunker.prepareChunks(source: audioURL, maxChunkSeconds: chunkSeconds, boostQuiet: boostQuiet)
+                let prepared = try AudioChunker.prepareChunks(source: audioURL, maxChunkSeconds: chunkSeconds,
+                                                              boostQuiet: true, skipSilence: skipSilence).chunks
+                return compress ? AudioChunker.compressForUpload(prepared) : prepared
             }.value
-            progress[session.id] = Progress(done: 0, total: chunks.count)
+            let total = chunks.count
+            progress[sessionID] = Progress(done: 0, total: total)
 
-            // Whisper-style models follow the script/style of the prompt text, so a
-            // Simplified-Chinese prompt steers Chinese output away from Traditional.
+            // 2. The lexicon rides along as a prompt. Whisper-family models copy
+            //    the prompt's script, so the Chinese lead-in is used only when the
+            //    user picked Chinese — on Auto it would turn English audio into
+            //    Chinese text.
             var promptParts: [String] = []
             if provider.supportsPrompt {
-                // Only for Chinese (or auto, where Chinese is the primary use case)
-                if language == .zh || language == .auto { promptParts.append("以下是普通话的句子，请使用简体中文转写。") }
-                if let hotwords = Learner.hotwordPrompt(store.lexicon) { promptParts.append(hotwords) }
+                if language == .zh { promptParts.append("以下是普通话的句子，请使用简体中文转写。") }
+                if let glossary = Learner.hotwordPrompt(store.lexicon, chinese: language == .zh) {
+                    promptParts.append(glossary)
+                }
             }
             let prompt = promptParts.isEmpty ? nil : promptParts.joined(separator: " ")
-            let appleLang = Self.effectiveAppleLang(language)
 
-            // 3. Transcribe chunk by chunk, retrying each failed chunk once
+            // 3. Transcribe, several chunks at a time
+            let languageCode = language.apiCode
+            let appleLanguage = Self.appleLanguage(language)
+            let results = await Parallel.map(
+                count: total, limit: Parallel.limit(for: provider),
+                progress: { [weak self] done in self?.progress[sessionID] = Progress(done: done, total: total) }
+            ) { index in
+                await Self.transcribeChunk(chunks[index], timeOffset: total > 1 ? chunks[index].start : 0,
+                                           provider: provider, model: model, languageCode: languageCode,
+                                           prompt: prompt, appleLanguage: appleLanguage)
+            }
+            AudioChunker.cleanup(chunks)
+
+            // 4. Merge in order
             var pieces: [String] = []
             var failures = 0
-            for (index, chunk) in chunks.enumerated() {
-                if provider.needsKey, provider.maxUploadMB.isFinite {
-                    let size = (try? FileManager.default.attributesOfItem(atPath: chunk.url.path)[.size] as? Int) ?? 0
-                    let mb = Double(size) / 1_048_576
-                    if mb > provider.maxUploadMB {
-                        throw VoxError.message(L.t(
-                            "Chunk is \(String(format: "%.1f", mb))MB, over \(provider.displayName)'s \(Int(provider.maxUploadMB))MB limit. Reduce chunk length in Settings.",
-                            "分段文件 \(String(format: "%.1f", mb))MB 超过 \(provider.displayName) 的 \(Int(provider.maxUploadMB))MB 上限，请在「设置 → 分段长度」中调小"))
-                    }
-                }
-                var text = ""
-                var lastError: Error?
-                for attempt in 0..<2 {
-                    do {
-                        if provider.id == "apple" {
-                            text = try await AppleSpeech.transcribeFile(url: chunk.url, language: appleLang, preferOnDevice: preferOnDevice)
-                        } else if provider.id == "deepgram" {
-                            text = try await DeepgramTranscriber.transcribe(fileURL: chunk.url, provider: provider,
-                                                                            model: model, language: language.apiCode)
-                        } else if provider.id == "elevenlabs" {
-                            text = try await ElevenLabsClient.transcribe(fileURL: chunk.url, model: model,
-                                                                         language: language.apiCode)
-                        } else if provider.id == "assemblyai" {
-                            let diarize = (UserDefaults.standard.object(forKey: "assemblyai.diarize") as? Bool) ?? true
-                            text = try await AssemblyAITranscriber.transcribe(fileURL: chunk.url, provider: provider, model: model,
-                                                                              language: language.apiCode, diarize: diarize)
-                        } else {
-                            text = try await CloudTranscriber.transcribe(fileURL: chunk.url, provider: provider, model: model,
-                                                                          language: language.apiCode, prompt: prompt)
-                        }
-                        lastError = nil
-                        break
-                    } catch {
-                        lastError = error
-                        if attempt == 0 { try? await Task.sleep(nanoseconds: 1_200_000_000) }
-                    }
-                }
-                if let lastError {
+            var lastFailure = ""
+            for (chunk, result) in zip(chunks, results) {
+                var text = result.text
+                if let failure = result.failure {
                     failures += 1
-                    text = L.t("[Chunk failed: \(lastError.localizedDescription)]",
-                               "〔本段转写失败：\(lastError.localizedDescription)〕")
+                    lastFailure = failure
+                    text = L.t("[Chunk failed: \(failure)]", "〔本段转写失败：\(failure)〕")
                 }
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if chunks.count > 1 {
+                // Diarized text already carries [mm:ss] speaker stamps of its own
+                if total > 1, !trimmed.hasPrefix("[") {
                     pieces.append("[\(Format.mmss(chunk.start))] \(trimmed)")
                 } else {
                     pieces.append(trimmed)
                 }
-                progress[session.id] = Progress(done: index + 1, total: chunks.count)
             }
-            AudioChunker.cleanup(chunks)
+            // Nothing but failure markers is not a transcript: report the error
+            // and store nothing (the audio stays).
+            if total > 0, failures == total {
+                throw VoxError.message(total == 1 ? lastFailure
+                    : L.t("all \(total) chunks failed — last error: ",
+                          "全部 \(total) 段转写都失败了，最后一次错误：") + lastFailure)
+            }
 
-            let joined = pieces.joined(separator: chunks.count > 1 ? "\n\n" : "\n")
+            var joined = pieces.joined(separator: total > 1 ? "\n\n" : "\n")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
+            // Chinese always comes out Simplified, whatever script the model chose
+            if language == .zh || language == .auto, LanguageDetect.shouldConvertToSimplified(joined) {
+                joined = LanguageDetect.simplified(joined)
+            }
 
-            // 4. Create the version and attach the version (original text preserved)
+            var notes: [String] = []
+            if failures > 0 {
+                notes.append(L.t("\(failures)/\(total) chunks failed", "\(failures)/\(total) 段失败"))
+            }
             var version = TranscriptVersion(
                 providerID: provider.id, model: model, language: language.rawValue,
-                originalText: joined, chunkCount: chunks.count,
-                note: failures > 0 ? L.t("\(failures)/\(chunks.count) chunks failed", "\(failures)/\(chunks.count) 段失败") : nil)
+                originalText: joined, chunkCount: total, note: nil)
             version.source = sourceLabel
+            version.sourceID = sourceID
 
-            // 5. Optional: AI grammar correction (holistic proofread using the user glossary)
+            // 5. Optional AI cleanup (the model's own text is always kept)
             if AICorrector.autoEnabled && AICorrector.isConfigured && failures == 0 {
-                progress[session.id] = Progress(done: chunks.count, total: chunks.count,
-                                                label: L.t("AI correcting…", "AI 修正中…"))
+                progress[sessionID] = Progress(done: total, total: total, label: L.t("AI correcting…", "AI 修正中…"))
                 do {
                     let outcome = try await AICorrector.correct(
                         text: version.displayText, language: version.language, lexicon: store.lexicon)
                     if outcome.hasChange {
                         version.correctedText = outcome.text
-                        var tag = L.t("AI corrected", "AI 修正")
-                        if outcome.skippedChunks > 0 {
-                            tag += L.t(" (\(outcome.skippedChunks) chunk(s) skipped)", "（\(outcome.skippedChunks) 段跳过）")
-                        }
-                        version.note = version.note.map { $0 + " · " + tag } ?? tag
                     } else if outcome.skippedChunks > 0 {
-                        let tag = L.t("AI correction skipped", "AI 修正被跳过")
-                        version.note = version.note.map { $0 + " · " + tag } ?? tag
+                        notes.append(L.t("AI correction skipped", "AI 修正被跳过"))
                     }
                 } catch {
-                    let tag = L.t("AI correction failed", "AI 修正失败")
-                    version.note = version.note.map { $0 + " · " + tag } ?? tag
+                    notes.append(L.t("AI correction failed", "AI 修正失败"))
                 }
             }
+            version.note = notes.isEmpty ? nil : notes.joined(separator: " · ")
 
-            store.appendTranscript(version, to: session.id)
-            AutoNamer.nameIfNeeded(sessionID: session.id, store: store)
+            store.appendTranscript(version, to: sessionID)
+            AutoNamer.nameIfNeeded(sessionID: sessionID, store: store)
             return version
         } catch {
             AppState.shared.errorMessage = L.t("Transcription failed for “\(session.title)”: ", "「\(session.title)」转写失败：")
                 + error.localizedDescription
             return nil
         }
+    }
+
+    /// One chunk's outcome: cleaned text, or the failure description.
+    struct ChunkResult: Sendable {
+        var text: String
+        var failure: String?
+    }
+
+    /// Transcribes one chunk off the main actor, so several can be in flight at
+    /// once. A failed request is retried once, and up to twice more while the
+    /// failure stays transient (5xx, TLS resets, dropped connections, timeouts).
+    nonisolated static func transcribeChunk(_ chunk: AudioChunk, timeOffset: TimeInterval,
+                                            provider: Provider, model: String,
+                                            languageCode: String?, prompt: String?,
+                                            appleLanguage: String) async -> ChunkResult {
+        var text = ""
+        var lastError: Error?
+        for attempt in 0..<4 {
+            do {
+                switch provider.id {
+                case "apple":
+                    text = try await AppleSpeech.transcribeFile(url: chunk.url, language: appleLanguage)
+                case LocalWhisper.providerID:
+                    text = try await LocalWhisper.shared.transcribe(audio: chunk.url, model: model,
+                                                                    language: languageCode, prompt: prompt)
+                default:
+                    text = try await CloudTranscriber.transcribe(fileURL: chunk.url, provider: provider, model: model,
+                                                                 language: languageCode, prompt: prompt,
+                                                                 timeOffset: timeOffset)
+                }
+                lastError = nil
+                break
+            } catch {
+                lastError = error
+                guard attempt == 0 || (attempt < 3 && VoxError.isTransient(error)) else { break }
+                let backoff: [UInt64] = [1_200_000_000, 3_000_000_000, 6_000_000_000]
+                try? await Task.sleep(nanoseconds: backoff[min(attempt, backoff.count - 1)])
+            }
+        }
+        if let lastError {
+            return ChunkResult(text: "", failure: lastError.localizedDescription)
+        }
+        // A model that hears nothing sometimes returns our own prompt, or
+        // video-caption boilerplate, instead of speech.
+        if Learner.isPromptEcho(text) { return ChunkResult(text: "") }
+        return ChunkResult(text: Learner.strippingCaptionHallucinations(text))
     }
 }

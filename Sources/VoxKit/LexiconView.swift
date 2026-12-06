@@ -18,11 +18,6 @@ private struct LexiconContent: View {
             VStack(alignment: .leading, spacing: 18) {
                 Text(L.t("Lexicon", "词典"))
                     .font(.title2.weight(.semibold))
-                Text(L.t("Your vocabulary — injected into transcription and AI correction. Words you type while correcting transcripts are added automatically.",
-                         "你的词库——注入转写与 AI 修正。修正文本时改出的新词会自动加入。"))
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-
                 hotwordsSection
                 candidatesSection
             }
@@ -38,13 +33,11 @@ private struct LexiconContent: View {
     private var hotwordsSection: some View {
         Card {
             VStack(alignment: .leading, spacing: 10) {
-                Label(L.t("Hotwords (proper nouns, names, jargon)", "热词（专有名词、人名、术语）"), systemImage: "flame")
+                Label(L.t("Names and terms", "人名与术语"), systemImage: "flame")
                     .font(.headline)
-                    .help(L.t("Injected into transcription and AI correction so these terms come out right",
-                              "注入转写模型与 AI 修正，让专有名词从源头拼对"))
 
                 HStack {
-                    TextField(L.t("Type a hotword and press Return", "输入热词后回车"), text: $newHotword)
+                    TextField(L.t("Add a word", "添加一个词"), text: $newHotword)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 220)
                         .onSubmit { addHotword() }
@@ -52,7 +45,7 @@ private struct LexiconContent: View {
                         .disabled(newHotword.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
 
-                FlowChips(items: store.lexicon.hotwords, emptyHint: L.t("No hotwords yet", "暂无热词")) { word in
+                FlowChips(items: store.lexicon.hotwords, emptyHint: L.t("None yet", "暂无")) { word in
                     HStack(spacing: 4) {
                         Text(word)
                         Button {
@@ -83,7 +76,7 @@ private struct LexiconContent: View {
         Card {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Label(L.t("Frequent words (mined from your transcripts)", "高频词（从你的转写里自动统计）"), systemImage: "chart.bar.fill")
+                    Label(L.t("Frequent in your transcripts", "转写中的高频词"), systemImage: "chart.bar.fill")
                         .font(.headline)
                     Spacer()
                     Button {
@@ -94,7 +87,7 @@ private struct LexiconContent: View {
                     .buttonStyle(.borderless)
                 }
                 FlowChips(items: candidates.map { "\($0.0)|\($0.1)" },
-                          emptyHint: L.t("Your frequent words will appear here as you record more", "录音多了之后这里会出现你的高频词")) { packed in
+                          emptyHint: L.t("None yet", "暂无")) { packed in
                     let parts = packed.split(separator: "|")
                     let word = String(parts.first ?? "")
                     let count = parts.count > 1 ? String(parts[1]) : ""

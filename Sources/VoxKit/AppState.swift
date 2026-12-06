@@ -1,6 +1,7 @@
 import SwiftUI
 import AVFoundation
 import AppKit
+import os
 
 enum MainPage: String, CaseIterable, Identifiable {
     case record, speak, history, lexicon, settings
@@ -89,6 +90,11 @@ final class AppState: ObservableObject, @unchecked Sendable {
     let service = TranscriptionService()
     private let live = AppleLiveRecognizer()
     private var usingLive = false
+    /// Guards `startRecording` against re-entry during its async startup window
+    /// (phase stays `.idle` across the permission / live / capture-start awaits, so
+    /// a second hotkey tap or click would otherwise double-start on the shared
+    /// recorder — leaking an orphan WAV and a duplicate live-recognition task).
+    private var isStarting = false
 
     // Multi-track meeting recording
     /// Selected sources for the next meeting (device UIDs; "" = system default mic)
@@ -99,8 +105,14 @@ final class AppState: ObservableObject, @unchecked Sendable {
     private var pendingMeetingFolder: String?
     /// True while an offline mix is being generated (drives a progress indicator)
     @Published var meetingMixing = false
+    /// Key of the meeting source currently transcribing (a track/mix `sourceID`) or
+    /// being AI-corrected (a `transcriptID`). Set synchronously before the async work
+    /// so it both drives the per-source spinner and serializes meeting transcribe /
+    /// clean-up — they share one session-scoped progress slot and must not collide.
+    /// nil = nothing in flight.
+    @Published private(set) var transcribingSource: String?
     /// Provider/model captured at recording start (per-mode selection)
-    private(set) var activeProvider: Provider = Providers.appleLocal
+    private(set) var activeProvider: Provider = Providers.apple
     private var activeModel = ""
 
     var isRecording: Bool { phase == .recording || phase == .paused }
@@ -130,6 +142,17 @@ final class AppState: ObservableObject, @unchecked Sendable {
                     "麦克风没有送出音频（可能被其他应用占用或设备未就绪），自动重试后仍失败。请再按一次快捷键重试，或在「听写」页换一个麦克风。")
             }
         }
+        // Capture died mid-recording (mic unplugged, HAL reset): the file was
+        // finalized and kept — salvage it through the normal stop path instead of
+        // throwing the recording away.
+        recorder.onInterrupted = { [weak self] in
+            Task { @MainActor in
+                guard let self, self.isRecording, !self.isMeetingRecording else { return }
+                self.errorMessage = L.t("The microphone was disconnected — the audio recorded so far was kept and transcribed.",
+                                        "麦克风连接中断——已保留已录下的部分并转写。")
+                await self.stopAndFinish()
+            }
+        }
         restoreModel()
     }
 
@@ -137,21 +160,14 @@ final class AppState: ObservableObject, @unchecked Sendable {
 
     // MARK: Model selection (remembered per mode)
 
-    /// Stored provider for a mode, with first-run smart defaults based on configured keys:
-    /// meetings lean AssemblyAI (diarization), dictation leans OpenAI.
+    /// The service chosen for a mode. Until one is chosen: OpenAI if its key is
+    /// set, otherwise Apple's recognizer, which needs no setup.
     nonisolated static func storedProvider(for mode: TranscriptionMode) -> String {
-        let defaults = UserDefaults.standard
-        if let v = defaults.string(forKey: "provider.\(mode.rawValue)"),
-           Providers.all.contains(where: { $0.id == v }) {
-            return v
+        if let stored = UserDefaults.standard.string(forKey: "provider.\(mode.rawValue)"),
+           Providers.all.contains(where: { $0.id == stored }) {
+            return stored
         }
-        if mode == .meeting, Keychain.has(account: "assemblyai") { return "assemblyai" }
-        if mode == .quick, Keychain.has(account: "openai") { return "openai" }
-        if let legacy = defaults.string(forKey: "providerID"),
-           Providers.all.contains(where: { $0.id == legacy }) {
-            return legacy
-        }
-        return "apple"
+        return Keychain.has(account: "openai") ? "openai" : "apple"
     }
 
     func provider(for mode: TranscriptionMode) -> Provider {
@@ -164,9 +180,6 @@ final class AppState: ObservableObject, @unchecked Sendable {
         if let saved = UserDefaults.standard.string(forKey: "model.\(effectiveMode.rawValue).\(pid)"),
            models.contains(saved) {
             return saved
-        }
-        if let legacy = UserDefaults.standard.string(forKey: "model.\(pid)"), models.contains(legacy) {
-            return legacy
         }
         // Meetings on OpenAI default to the diarizing model (speaker labels)
         if effectiveMode == .meeting, pid == "openai", models.contains("gpt-4o-transcribe-diarize") {
@@ -202,31 +215,6 @@ final class AppState: ObservableObject, @unchecked Sendable {
         Binding(get: { self.model }, set: { self.selectModel($0) })
     }
 
-    /// Per-mode bindings for the Settings page
-    func providerBinding(for mode: TranscriptionMode) -> Binding<String> {
-        Binding(get: { Self.storedProvider(for: mode) },
-                set: { newID in
-                    UserDefaults.standard.set(newID, forKey: "provider.\(mode.rawValue)")
-                    if mode == self.uiMode {
-                        self.providerID = newID
-                        self.restoreModel()
-                    }
-                    self.objectWillChange.send()
-                })
-    }
-
-    func modelBinding(for mode: TranscriptionMode) -> Binding<String> {
-        Binding(get: {
-            let pid = Self.storedProvider(for: mode)
-            return self.resolvedModel(forProvider: pid, mode: mode)
-        }, set: { m in
-            let pid = Self.storedProvider(for: mode)
-            UserDefaults.standard.set(m, forKey: "model.\(mode.rawValue).\(pid)")
-            if mode == self.uiMode { self.model = m }
-            self.objectWillChange.send()
-        })
-    }
-
     // MARK: Recording flow
 
     func toggleQuick() {
@@ -246,7 +234,9 @@ final class AppState: ObservableObject, @unchecked Sendable {
     }
 
     func startRecording(_ mode: TranscriptionMode) async {
-        guard phase == .idle || isDonePhase else { return }
+        guard (phase == .idle || isDonePhase), !isStarting else { return }
+        isStarting = true
+        defer { isStarting = false }
         // A lingering review panel from the previous dictation closes silently
         if reviewTarget != nil { finishReview(editedText: nil) }
         guard await AudioRecorder.ensurePermission() else {
@@ -267,8 +257,19 @@ final class AppState: ObservableObject, @unchecked Sendable {
             selectedPage = .settings
             return
         }
+        if provider.id == LocalWhisper.providerID,
+           let reason = LocalWhisper.unavailableReason(model: resolvedModel(forProvider: provider.id, mode: mode)) {
+            errorMessage = reason
+            selectedPage = .settings
+            return
+        }
         activeProvider = provider
         activeModel = resolvedModel(forProvider: provider.id, mode: mode)
+        if provider.id == LocalWhisper.providerID {
+            // Load the model while the user is speaking, not after they stop
+            let model = activeModel
+            Task.detached(priority: .userInitiated) { await LocalWhisper.shared.warmUp(model: model) }
+        }
 
         let url = store.newAudioURL()
         liveText = ""
@@ -276,9 +277,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
 
         // On-device recognition + Quick Dictation → live streaming text
         if provider.id == "apple" && mode == .quick {
-            let lang = TranscriptionService.effectiveAppleLang(language)
-            let preferOnDevice = (UserDefaults.standard.object(forKey: "apple.onDevice") as? Bool) ?? true
-            if await live.start(language: lang, preferOnDevice: preferOnDevice) {
+            if await live.start(language: TranscriptionService.appleLanguage(language)) {
                 usingLive = true
                 recorder.bufferHandler = { [live] buffer in live.append(buffer) }
             }
@@ -286,10 +285,20 @@ final class AppState: ObservableObject, @unchecked Sendable {
         if !usingLive { recorder.bufferHandler = nil }
 
         do {
-            // Resolve the selected microphone; fall back to system default if unplugged
-            let device = AudioDeviceManager.shared.resolve(uid: micUID)
-            if !micUID.isEmpty && device == nil { micUID = "" }
-            try recorder.start(to: url, device: device)
+            // Resolve the selected microphone; fall back to system default if it vanished
+            let requestedUID = micUID
+            let deviceUID: String?
+            switch AudioDeviceManager.shared.resolutionForRecording(uid: requestedUID) {
+            case .systemDefault:
+                deviceUID = nil
+            case .resolved:
+                deviceUID = requestedUID
+            case .unavailable:
+                deviceUID = nil
+                micUID = ""                  // reset the stale picker selection
+                AudioLog.devices.log("selected mic uid=\(requestedUID, privacy: .public) unavailable; using system default")
+            }
+            try await recorder.start(to: url, deviceUID: deviceUID)
         } catch {
             live.cancel()
             errorMessage = L.t("Failed to start recording: ", "录音启动失败：") + error.localizedDescription
@@ -317,7 +326,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
     /// then every CoreAudio input device (including any loopback).
     func availableMeetingSources() -> [AudioSource] {
         var list = [Self.systemDefaultSource()]
-        list.append(AudioSource(displayName: L.t("System Audio (Native, macOS 13+)", "系统声音（原生，macOS 13+）"),
+        list.append(AudioSource(displayName: L.t("System Audio", "系统声音"),
                                 kind: .systemAudioNative, deviceUID: AudioSource.nativeSystemUID,
                                 channels: 2, sampleRate: 48000))
         for d in AudioDeviceManager.shared.devices {
@@ -414,7 +423,11 @@ final class AppState: ObservableObject, @unchecked Sendable {
     }
 
     /// Transcribes a specific track or mix of a meeting, tagging the result.
-    func transcribeMeetingAudio(session: Session, audioURL: URL, label: String) {
+    func transcribeMeetingAudio(session: Session, audioURL: URL, label: String, sourceID: String? = nil) {
+        // Serialize against any other transcribe/clean-up for this meeting. The
+        // synchronous marker closes the gap before service.progress is set inside
+        // the Task (so two fast taps can't both slip through).
+        guard transcribingSource == nil, service.progress[session.id] == nil else { return }
         let p = provider(for: .meeting)
         let m = resolvedModel(forProvider: p.id, mode: .meeting)
         if p.needsKey && !Keychain.has(account: p.id) {
@@ -424,9 +437,11 @@ final class AppState: ObservableObject, @unchecked Sendable {
         }
         let lang = LanguageChoice(rawValue: session.language) ?? .auto
         let store = self.store
+        transcribingSource = sourceID ?? label
         Task {
+            defer { transcribingSource = nil }
             await self.service.transcribe(session: session, provider: p, model: m, language: lang,
-                                          store: store, audioURL: audioURL, sourceLabel: label)
+                                          store: store, audioURL: audioURL, sourceLabel: label, sourceID: sourceID)
         }
     }
 
@@ -472,12 +487,11 @@ final class AppState: ObservableObject, @unchecked Sendable {
             await stopMeeting()
             return
         }
-        let mode = activeMode
         phase = .processing
         let duration = recorder.elapsed
 
         let micWasLive = recorder.isReceivingAudio
-        guard let url = recorder.stop(), duration > 0.4 else {
+        guard let url = await recorder.stop(), duration > 0.4 else {
             live.cancel()
             usingLive = false
             if let url = recorder.fileURL { try? FileManager.default.removeItem(at: url) }
@@ -489,57 +503,37 @@ final class AppState: ObservableObject, @unchecked Sendable {
         }
 
         let session = Session(
-            title: Session.autoTitle(mode: mode),
-            mode: mode, duration: duration,
+            title: Session.autoTitle(mode: .quick),
+            mode: .quick, duration: duration,
             audioFileName: url.lastPathComponent,
             language: language.rawValue)
         store.add(session)
 
-        if mode == .quick {
-            var delivered = false
-            if usingLive {
-                let text = await live.finish()
-                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    var version = TranscriptVersion(
-                        providerID: "apple", model: "on-device",
-                        language: language.rawValue, originalText: trimmed)
-                    // Optional: AI grammar correction (with glossary)
-                    if AICorrector.autoEnabled && AICorrector.isConfigured {
-                        processingDetail = L.t("AI correcting…", "AI 修正中…")
-                        if let outcome = try? await AICorrector.correct(
-                            text: version.displayText, language: version.language, lexicon: store.lexicon),
-                           outcome.hasChange {
-                            version.correctedText = outcome.text
-                            let tag = L.t("AI corrected", "AI 修正")
-                            version.note = version.note.map { $0 + " · " + tag } ?? tag
-                        }
-                        processingDetail = nil
-                    }
-                    store.appendTranscript(version, to: session.id)
-                    AutoNamer.nameIfNeeded(sessionID: session.id, store: store)
-                    deliverQuickResult(version.displayText, sessionID: session.id, transcriptID: version.id)
-                    delivered = true
+        // Apple's live recognizer already has the text; everything else (and a
+        // live run that heard nothing) goes through the file pipeline.
+        let liveText = usingLive ? await live.finish().trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        usingLive = false
+        if !liveText.isEmpty {
+            var version = TranscriptVersion(
+                providerID: "apple", model: "on-device",
+                language: language.rawValue, originalText: liveText)
+            if AICorrector.autoEnabled && AICorrector.isConfigured {
+                processingDetail = L.t("AI correcting…", "AI 修正中…")
+                if let outcome = try? await AICorrector.correct(
+                    text: liveText, language: version.language, lexicon: store.lexicon),
+                   outcome.hasChange {
+                    version.correctedText = outcome.text
                 }
+                processingDetail = nil
             }
-            usingLive = false
-            if !delivered {
-                // Cloud providers, or fallback to file transcription when live recognition produced nothing
-                let version = await service.transcribe(session: session, provider: activeProvider, model: activeModel,
-                                                       language: language, store: store)
-                if let version {
-                    deliverQuickResult(version.displayText, sessionID: session.id, transcriptID: version.id)
-                } else {
-                    finishQuickHUD(L.t("Failed — audio saved to History", "转写失败，录音已保存到历史"), success: false)
-                }
-            }
+            store.appendTranscript(version, to: session.id)
+            AutoNamer.nameIfNeeded(sessionID: session.id, store: store)
+            deliverQuickResult(version.displayText, sessionID: session.id, transcriptID: version.id)
+        } else if let version = await service.transcribe(session: session, provider: activeProvider, model: activeModel,
+                                                         language: language, store: store) {
+            deliverQuickResult(version.displayText, sessionID: session.id, transcriptID: version.id)
         } else {
-            usingLive = false
-            phase = .idle
-            selectedSessionID = session.id
-            selectedPage = .history
-            let p = activeProvider, m = activeModel, lang = language
-            Task { await self.service.transcribe(session: session, provider: p, model: m, language: lang, store: self.store) }
+            finishQuickHUD(L.t("Failed — audio saved to History", "转写失败，录音已保存到历史"), success: false)
         }
     }
 
@@ -556,12 +550,13 @@ final class AppState: ObservableObject, @unchecked Sendable {
 
     /// Imports audio files (drag & drop or open panel) — transcodes then transcribes on demand.
     func importAudioFiles(_ urls: [URL]) {
-        let supported: Set<String> = ["wav", "mp3", "m4a", "aac", "flac", "aif", "aiff", "caf", "mp4"]
+        let supported = Set(AudioChunker.importableExtensions)
+        let formatList = AudioChunker.importableExtensions.joined(separator: " / ")
         Task {
             for url in urls {
                 guard supported.contains(url.pathExtension.lowercased()) else {
-                    errorMessage = L.t("Unsupported format: \(url.lastPathComponent) (wav / mp3 / m4a / aac / flac / aiff / caf)",
-                                       "不支持的格式：\(url.lastPathComponent)（支持 wav / mp3 / m4a / aac / flac / aiff / caf）")
+                    errorMessage = L.t("Unsupported format: \(url.lastPathComponent) (\(formatList))",
+                                       "不支持的格式：\(url.lastPathComponent)（支持 \(formatList)）")
                     continue
                 }
                 importingCount += 1
@@ -580,29 +575,28 @@ final class AppState: ObservableObject, @unchecked Sendable {
     /// Manually triggers AI correction (button on the detail page)
     func aiCorrect(sessionID: UUID, transcriptID: UUID) {
         guard AICorrector.isConfigured else {
-            errorMessage = L.t("AI correction is not configured. See Settings → AI Correction.",
-                               "AI 修正还没有配置，请到「设置 → AI 修正」选择模型。")
+            errorMessage = L.t("AI Cleanup isn't set up yet — choose a model in Settings.", "AI 清理还没有配置，请到「设置」选择模型。")
             selectedPage = .settings
             return
         }
-        guard service.progress[sessionID] == nil else { return }
+        guard transcribingSource == nil, service.progress[sessionID] == nil else {
+            errorMessage = L.t("Another transcription or correction is still running — please wait.",
+                               "还有转写或修正正在进行，请稍候。")
+            return
+        }
+        guard let session = store.session(sessionID),
+              let version = session.transcripts.first(where: { $0.id == transcriptID }) else { return }
+        transcribingSource = transcriptID.uuidString   // synchronous marker; serializes vs. transcribe
         Task {
-            guard let session = store.session(sessionID),
-                  let version = session.transcripts.first(where: { $0.id == transcriptID }) else { return }
+            defer { transcribingSource = nil }
             service.progress[sessionID] = .init(done: 1, total: 1, label: L.t("AI correcting…", "AI 修正中…"))
             defer { service.progress[sessionID] = nil }
             do {
                 let outcome = try await AICorrector.correct(
                     text: version.displayText, language: version.language, lexicon: store.lexicon)
                 if outcome.hasChange {
-                    var tag = L.t("AI corrected", "AI 修正")
-                    if outcome.skippedChunks > 0 {
-                        tag += L.t(" (\(outcome.skippedChunks) chunk(s) skipped)", "（\(outcome.skippedChunks) 段跳过）")
-                    }
-                    let finalTag = tag
                     store.updateTranscript(sessionID: sessionID, transcriptID: transcriptID) {
                         $0.correctedText = outcome.text
-                        $0.note = $0.note.map { n in n.contains(finalTag) ? n : n + " · " + finalTag } ?? finalTag
                     }
                 } else if outcome.skippedChunks > 0 {
                     errorMessage = L.t("The AI output drifted too far from the original or was blocked by guardrails; the original text was kept. Retry, or switch the correction model in Settings.",

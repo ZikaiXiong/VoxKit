@@ -24,14 +24,42 @@ final class AudioDeviceManager: ObservableObject {
         DispatchQueue.main.async { self.devices = list }
     }
 
-    /// UID → current AudioDeviceID; nil when the device is unplugged (fall back to system default)
-    func resolve(uid: String) -> AudioDeviceID? {
-        guard !uid.isEmpty else { return nil }
-        return Self.inputDevices().first { $0.id == uid }?.audioID
-    }
-
     func name(forUID uid: String) -> String? {
         devices.first { $0.id == uid }?.name
+    }
+
+    /// Explicit resolution outcome for the recording start path — distinguishes
+    /// "follow system default" from "the picked device vanished" so the caller can
+    /// fall back *and* reset the stale selection (instead of silently treating an
+    /// unplugged mic as "default").
+    enum Resolution: Equatable {
+        case systemDefault                 // empty UID → follow the system default
+        case resolved(AudioDeviceID)       // UID found among current input devices
+        case unavailable                   // UID set but no matching device is present
+    }
+
+    /// Pure resolution against an explicit device list — hardware-free, so the
+    /// fallback logic is unit-testable.
+    static func resolution(uid: String, in devices: [Device]) -> Resolution {
+        guard !uid.isEmpty else { return .systemDefault }
+        if let match = devices.first(where: { $0.id == uid }) { return .resolved(match.audioID) }
+        return .unavailable
+    }
+
+    /// Fresh-queried resolution used at recording start (the cached `devices` list
+    /// updates asynchronously on hot-plug, so re-enumerate for an accurate answer).
+    func resolutionForRecording(uid: String) -> Resolution {
+        Self.resolution(uid: uid, in: Self.inputDevices())
+    }
+
+    /// Device UID for a live AudioDeviceID (for logging / diagnostics).
+    static func uid(for id: AudioDeviceID) -> String? {
+        stringProperty(id, selector: kAudioDevicePropertyDeviceUID, scope: kAudioObjectPropertyScopeGlobal)
+    }
+
+    /// Human-readable device name for a live AudioDeviceID (for logging).
+    static func name(for id: AudioDeviceID) -> String? {
+        stringProperty(id, selector: kAudioObjectPropertyName, scope: kAudioObjectPropertyScopeGlobal)
     }
 
     // MARK: CoreAudio

@@ -6,20 +6,15 @@ struct VoxKitApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
     @StateObject private var state = AppState.shared
 
-    init() {
-        // Must run before anything reads UserDefaults / the data directory
-        Migration.runIfNeeded()
-    }
-
     var body: some Scene {
         Window(L.appName, id: "main") {
-            MainWindow()
+            LanguageScoped { MainWindow() }
                 .environmentObject(state)
         }
         .defaultSize(width: 1000, height: 660)
 
         MenuBarExtra {
-            MenuBarView()
+            LanguageScoped { MenuBarView() }
                 .environmentObject(state)
         } label: {
             Image(systemName: menuIcon)

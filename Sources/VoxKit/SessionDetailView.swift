@@ -31,36 +31,36 @@ private struct DetailContent: View {
         VStack(alignment: .leading, spacing: 14) {
             header
             if live.meeting != nil {
+                // Multi-track meetings present per-source audio + transcripts in the panel.
                 MeetingPanel(session: live, state: state, store: store)
             } else {
                 PlayerBar(url: store.audioURL(for: live))
-            }
-
-            if let version {
-                versionBar(version)
-                textTabs(version)
-                footer(version)
-            } else if let progress = inProgress {
-                Spacer()
-                VStack(spacing: 10) {
-                    ProgressView()
-                    Text(progress.label ?? (progress.total > 1
-                         ? L.t("Transcribing chunk \(min(progress.done + 1, progress.total))/\(progress.total)…",
-                               "正在转写 第 \(min(progress.done + 1, progress.total))/\(progress.total) 段…")
-                         : L.t("Transcribing…", "正在转写…")))
-                        .foregroundStyle(.secondary)
+                if let version {
+                    versionBar(version)
+                    textTabs(version)
+                    footer(version)
+                } else if let progress = inProgress {
+                    Spacer()
+                    VStack(spacing: 10) {
+                        ProgressView()
+                        Text(progress.label ?? (progress.total > 1
+                             ? L.t("Transcribing chunk \(min(progress.done + 1, progress.total))/\(progress.total)…",
+                                   "正在转写 第 \(min(progress.done + 1, progress.total))/\(progress.total) 段…")
+                             : L.t("Transcribing…", "正在转写…")))
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    Spacer()
+                } else {
+                    Spacer()
+                    VStack(spacing: 12) {
+                        Text(L.t("This recording has no transcript yet", "这条录音还没有转写结果"))
+                            .foregroundStyle(.secondary)
+                        retranscribeMenu(label: L.t("Transcribe with…", "选择模型转写"))
+                    }
+                    .frame(maxWidth: .infinity)
+                    Spacer()
                 }
-                .frame(maxWidth: .infinity)
-                Spacer()
-            } else if live.meeting == nil {
-                Spacer()
-                VStack(spacing: 12) {
-                    Text(L.t("This recording has no transcript yet", "这条录音还没有转写结果"))
-                        .foregroundStyle(.secondary)
-                    retranscribeMenu(label: L.t("Transcribe with…", "选择模型转写"))
-                }
-                .frame(maxWidth: .infinity)
-                Spacer()
             }
         }
         .padding(18)
@@ -86,27 +86,32 @@ private struct DetailContent: View {
                     .textFieldStyle(.plain)
                     .font(.title2.weight(.semibold))
                 Spacer()
+                if let url = store.revealURL(for: live) {
+                    Button {
+                        revealInFinder(url)
+                    } label: {
+                        Image(systemName: "folder")
+                    }
+                    .help(L.t("Show in Finder", "在访达中显示"))
+                }
                 Button {
                     store.togglePin(session.id)
                 } label: {
                     Image(systemName: live.pinned ? "pin.fill" : "pin")
                         .foregroundStyle(live.pinned ? Color.orange : Color.secondary)
                 }
-                .help(live.pinned
-                      ? L.t("Pinned — never auto-deleted. Click to unpin.", "已置顶——永不自动删除。点击取消。")
-                      : L.t("Pin to protect from auto-delete", "置顶以防止自动删除"))
+                .help(live.pinned ? L.t("Unpin", "取消置顶") : L.t("Pin", "置顶"))
                 Button(role: .destructive) {
                     store.delete(live)
                     state.selectedSessionID = nil
                 } label: {
                     Image(systemName: "trash")
                 }
-                .help(L.t("Delete this recording and all transcripts", "删除此录音及全部转写"))
+                .help(L.t("Delete", "删除"))
             }
             HStack(spacing: 8) {
                 TagChip(text: live.mode.label, color: live.mode == .quick ? .blue : .purple)
-                Text(L.t("\(Format.shortDate(live.date)) · \(Format.mmss(live.duration)) · \(live.transcripts.count) transcript version(s)",
-                         "\(Format.shortDate(live.date)) · 时长 \(Format.mmss(live.duration)) · \(live.transcripts.count) 个转写版本"))
+                Text("\(Format.shortDate(live.date)) · \(Format.mmss(live.duration))")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -116,41 +121,40 @@ private struct DetailContent: View {
     // MARK: Versions & re-transcription
 
     private func versionBar(_ version: TranscriptVersion) -> some View {
-        HStack(spacing: 10) {
-            Picker(L.t("Version", "版本"), selection: Binding(
-                get: { version.id },
-                set: { store.setCurrentTranscript(sessionID: session.id, transcriptID: $0) }
-            )) {
-                ForEach(live.transcripts) { v in
-                    Text("\(v.source.map { "\($0) · " } ?? "")\(Providers.by(v.providerID).displayName) · \(v.model == "on-device" ? L.t("on-device", "本机") : v.model)")
-                        .tag(v.id)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                Picker(L.t("Version", "版本"), selection: Binding(
+                    get: { version.id },
+                    set: { store.setCurrentTranscript(sessionID: session.id, transcriptID: $0) }
+                )) {
+                    ForEach(live.transcripts) { v in
+                        Text("\(v.source.map { "\($0) · " } ?? "")\(Providers.displayName(forID: v.providerID)) · \(v.model == "on-device" ? L.t("on-device", "本机") : v.model)")
+                            .tag(v.id)
+                    }
                 }
-            }
-            .fixedSize()
+                .labelsHidden()
+                .frame(maxWidth: 320)
 
-            if version.chunkCount > 1 {
-                TagChip(text: L.t("Auto-split: \(version.chunkCount) chunks", "自动分了 \(version.chunkCount) 段"), color: .indigo)
+                Spacer(minLength: 0)
+
+                if let progress = inProgress {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text(progress.label ?? (progress.total > 1
+                             ? "\(progress.done)/\(progress.total)"
+                             : L.t("Working…", "转写中")))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                } else {
+                    aiCorrectButton(version)
+                    // Meetings re-transcribe from the track manager above, not here
+                    if live.meeting == nil {
+                        retranscribeMenu(label: L.t("Redo", "重转"))
+                    }
+                }
             }
             if let note = version.note {
-                TagChip(text: note, color: note.contains(L.t("failed", "失败")) ? .orange : .teal)
-            }
-
-            Spacer()
-
-            if let progress = inProgress {
-                HStack(spacing: 6) {
-                    ProgressView().controlSize(.small)
-                    Text(progress.label ?? (progress.total > 1
-                         ? "\(progress.done)/\(progress.total)"
-                         : L.t("Working…", "转写中")))
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            } else {
-                aiCorrectButton(version)
-                // Meetings re-transcribe from the track manager above, not here
-                if live.meeting == nil {
-                    retranscribeMenu(label: L.t("Redo", "重转"))
-                }
+                Text(note).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
         }
     }
@@ -161,26 +165,16 @@ private struct DetailContent: View {
         } label: {
             Label(L.t("Clean Up", "清理润色"), systemImage: "wand.and.stars")
         }
-        .help(AICorrector.isConfigured
-              ? L.t("Proofread with \(AICorrector.configuredLabel) using your glossary", "用 \(AICorrector.configuredLabel) 带词库整体校对")
-              : L.t("Configure under Settings → AI Correction first", "先到「设置 → AI 修正」选择模型"))
     }
 
-    @ViewBuilder
+    /// One flat menu: a header per service that is ready to use, its models below.
     private func retranscribeMenu(label: String) -> some View {
         Menu {
-            ForEach(Providers.all) { p in
-                if p.id == "apple" {
-                    Button(p.displayName) {
-                        state.retranscribe(session: live, providerID: p.id, model: "on-device")
-                    }
-                } else {
-                    let models = ProviderConfig.models(p)
-                    if !models.isEmpty {
-                        Menu(p.displayName) {
-                            ForEach(models, id: \.self) { m in
-                                Button(m) { state.retranscribe(session: live, providerID: p.id, model: m) }
-                            }
+            ForEach(Providers.all.filter(Self.isUsable)) { provider in
+                Section(provider.displayName) {
+                    ForEach(ProviderConfig.models(provider), id: \.self) { model in
+                        Button(model == "on-device" ? provider.displayName : model) {
+                            state.retranscribe(session: live, providerID: provider.id, model: model)
                         }
                     }
                 }
@@ -189,7 +183,11 @@ private struct DetailContent: View {
             Label(label, systemImage: "arrow.triangle.2.circlepath")
         }
         .fixedSize()
-        .help(L.t("Re-transcribe with another model (the audio is never lost)", "用其他模型重新转写（原录音永不丢失）"))
+    }
+
+    private static func isUsable(_ provider: Provider) -> Bool {
+        if provider.needsKey { return Keychain.has(account: provider.id) }
+        return provider.id != LocalWhisper.providerID || LocalWhisper.isInstalled
     }
 
     // MARK: Text area
@@ -205,9 +203,6 @@ private struct DetailContent: View {
                 .labelsHidden()
                 .frame(width: 210)
 
-                if version.hasCorrection {
-                    TagChip(text: L.t("Differs from original", "与原文不同"), color: .green)
-                }
                 Spacer()
             }
 
@@ -264,14 +259,13 @@ private struct DetailContent: View {
                 let corrected = version.correctedText ?? version.originalText
                 let learned = store.learn(original: version.originalText, corrected: corrected)
                 showToast(learned > 0
-                          ? L.t("Saved — \(learned) new word(s) added to the lexicon", "已保存，\(learned) 个新词加入词库")
+                          ? L.t("Saved. New lexicon words: \(learned)", "已保存，新增词条 \(learned) 个")
                           : L.t("Corrected text saved", "已保存修正稿"))
             } label: {
                 Label(L.t("Save & Learn", "保存修正并学习"), systemImage: "brain.head.profile")
             }
             .buttonStyle(.borderedProminent)
             .disabled(!version.hasCorrection)
-            .help(L.t("Words you typed in become lexicon hotwords", "你改出来的词会加入词库热词"))
         }
     }
 
@@ -280,10 +274,14 @@ private struct DetailContent: View {
         panel.nameFieldStringValue = live.title + ".txt"
         panel.allowedContentTypes = [.plainText]
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        var content = "# \(live.title)\n\(Format.shortDate(live.date)) · \(Format.mmss(live.duration)) · \(Providers.by(version.providerID).displayName) \(version.model)\n\n"
+        var content = "# \(live.title)\n\(Format.shortDate(live.date)) · \(Format.mmss(live.duration)) · \(Providers.displayName(forID: version.providerID)) \(version.model)\n\n"
         content += version.displayText
-        try? content.write(to: url, atomically: true, encoding: .utf8)
-        showToast(L.t("Exported", "已导出"))
+        do {
+            try content.write(to: url, atomically: true, encoding: .utf8)
+            showToast(L.t("Exported", "已导出"))
+        } catch {
+            state.errorMessage = L.t("Export failed: ", "导出失败：") + error.localizedDescription
+        }
     }
 
     private func showToast(_ text: String) {

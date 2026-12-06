@@ -21,20 +21,20 @@ enum CleanupSettings {
         UserDefaults.standard.object(forKey: "cleanup.autoSummary") as? Bool ?? true
     }
     /// Target title length (characters, for CJK; words ≈ half for Latin scripts)
-    static var summaryMaxChars: Int {
-        UserDefaults.standard.object(forKey: "cleanup.summaryChars") as? Int ?? 10
-    }
+    static let summaryMaxChars = 10
 
     /// Whether a session is eligible for auto-deletion. Always kept: pinned
-    /// recordings, recordings already AI-named (they were long enough to summarize,
-    /// so a later threshold change must not reclassify them away), and recordings
-    /// currently at or above the length threshold. Only short, un-pinned,
-    /// un-AI-named recordings expire `deleteAfterDays` after they were made.
+    /// recordings, multi-track meetings, recordings at or above the length
+    /// threshold, and anything with a non-auto title — AI-named (long enough to
+    /// summarize once, so a later threshold change must not reclassify them away)
+    /// or user-edited (a manual rename, and every imported file, signals the user
+    /// cares — deleting those would be silent data loss). Only short, un-pinned,
+    /// auto-titled recordings expire `deleteAfterDays` after they were made.
     static func isExpired(_ session: Session, now: Date,
                           thresholdSeconds: TimeInterval, deleteAfterDays: Int) -> Bool {
         guard !session.pinned else { return false }
         guard session.meeting == nil else { return false }   // multi-track meetings are never auto-deleted
-        guard session.titleState != .aiNamed else { return false }
+        guard session.titleState == .auto else { return false }
         guard session.duration < thresholdSeconds else { return false }
         let cutoff = now.addingTimeInterval(-Double(deleteAfterDays) * 86_400)
         return session.date < cutoff

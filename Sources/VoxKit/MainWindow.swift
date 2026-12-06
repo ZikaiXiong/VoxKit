@@ -78,10 +78,6 @@ struct MainWindow: View {
                         .foregroundStyle(LinearGradient.vox)
                     Text(L.t("Drop to import audio files", "松开以导入音频文件"))
                         .font(.title3.weight(.semibold))
-                    Text(L.t("Converted automatically — transcribe with any model afterwards",
-                             "自动转换格式并加入历史，随后可用任意模型转写"))
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
                 }
             }
             .padding(14)

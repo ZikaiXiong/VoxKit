@@ -7,6 +7,19 @@ extension LinearGradient {
         startPoint: .topLeading, endPoint: .bottomTrailing)
 }
 
+/// Rebuilds everything inside it from scratch when the interface language
+/// changes. Strings come from `L.t(...)` at render time, and SwiftUI only
+/// re-renders views whose inputs changed — so without a fresh identity, rows
+/// and menus whose inputs didn't change keep showing the previous language.
+struct LanguageScoped<Content: View>: View {
+    @EnvironmentObject private var state: AppState
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        content.id(state.uiLangPref)
+    }
+}
+
 /// Audio level meter
 struct LevelMeter: View {
     let level: Float

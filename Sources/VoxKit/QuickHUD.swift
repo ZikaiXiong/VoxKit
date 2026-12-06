@@ -30,7 +30,7 @@ final class HUDController {
         panel.isMovableByWindowBackground = true
         panel.becomesKeyOnlyIfNeeded = true
 
-        let host = NSHostingView(rootView: QuickHUDView().environmentObject(AppState.shared))
+        let host = NSHostingView(rootView: LanguageScoped { QuickHUDView() }.environmentObject(AppState.shared))
         host.frame = NSRect(x: 0, y: 0, width: 480, height: 116)
         panel.contentView = host
         self.panel = panel

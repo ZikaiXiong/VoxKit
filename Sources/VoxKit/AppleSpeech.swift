@@ -32,7 +32,7 @@ enum AppleSpeech {
     }
 
     /// Recognizes a whole audio file (pair with the chunker for long audio)
-    static func transcribeFile(url: URL, language: String, preferOnDevice: Bool) async throws -> String {
+    static func transcribeFile(url: URL, language: String) async throws -> String {
         guard await ensurePermission() else {
             throw VoxError.message(L.t("Speech recognition denied: allow VoxKit under System Settings → Privacy & Security → Speech Recognition",
                                        "未获得语音识别权限：请在「系统设置 → 隐私与安全性 → 语音识别」中允许「声记」"))
@@ -43,7 +43,7 @@ enum AppleSpeech {
         let request = SFSpeechURLRecognitionRequest(url: url)
         request.shouldReportPartialResults = true
         request.taskHint = .dictation
-        if preferOnDevice && recognizer.supportsOnDeviceRecognition {
+        if recognizer.supportsOnDeviceRecognition {
             request.requiresOnDeviceRecognition = true
         }
 
@@ -101,14 +101,14 @@ final class AppleLiveRecognizer: @unchecked Sendable {
     /// Live text callback, delivered on the main thread
     var onUpdate: ((String) -> Void)?
 
-    func start(language: String, preferOnDevice: Bool) async -> Bool {
+    func start(language: String) async -> Bool {
         guard await AppleSpeech.ensurePermission() else { return false }
         guard let recognizer = AppleSpeech.recognizer(for: language), recognizer.isAvailable else { return false }
 
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
         request.taskHint = .dictation
-        if preferOnDevice && recognizer.supportsOnDeviceRecognition {
+        if recognizer.supportsOnDeviceRecognition {
             request.requiresOnDeviceRecognition = true
         }
         lock.withLock {

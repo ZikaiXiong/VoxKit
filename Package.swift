@@ -8,7 +8,12 @@ let package = Package(
         .executableTarget(
             name: "VoxKit",
             path: "Sources/VoxKit"
-        )
+        ),
+        .testTarget(
+            name: "VoxKitTests",
+            dependencies: ["VoxKit"],
+            path: "Tests/VoxKitTests"
+        ),
     ],
     swiftLanguageVersions: [.v5]
 )

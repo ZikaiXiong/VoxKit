@@ -17,6 +17,9 @@ final class MeetingRecorder: ObservableObject {
         let fileName: String
         @Published var level: Float = 0
         var failed = false
+        /// Capture died mid-recording but the partial file was kept — the track
+        /// is still collected at stop, with a warning
+        var interrupted = false
         var lastError: Error?
         init(source: AudioSource, backend: LaneBackend, fileName: String) {
             self.source = source
@@ -51,8 +54,10 @@ final class MeetingRecorder: ObservableObject {
         for source in sources {
             let fileName = Self.safeFileName(for: source, existing: newLanes.map(\.fileName))
             let lane = Lane(source: source, backend: Self.makeBackend(for: source), fileName: fileName)
-            // Flag async silent-start / mid-capture failures too (not just sync open errors)
+            // Flag async silent-start failures too (not just sync open errors)
             lane.backend.onStartupFailure = { [weak lane] in lane?.failed = true }
+            // Mid-recording death keeps the partial track, with a warning
+            lane.backend.onInterrupted = { [weak lane] in lane?.interrupted = true }
             let url = tracksDir.appendingPathComponent(fileName)
             do {
                 try await lane.backend.start(to: url)
@@ -81,7 +86,7 @@ final class MeetingRecorder: ObservableObject {
     }
 
     private func tick() {
-        for lane in lanes where !lane.failed { lane.level = lane.backend.currentLevel }
+        for lane in lanes { lane.level = (lane.failed || lane.interrupted) ? 0 : lane.backend.currentLevel }
         guard pauseStart == nil else { return }
         elapsed = CFAbsoluteTimeGetCurrent() - startWall - pausedTotal
     }
@@ -122,7 +127,10 @@ final class MeetingRecorder: ObservableObject {
                 $0.processingFormat.sampleRate > 0 ? Double($0.length) / $0.processingFormat.sampleRate : 0
             } ?? 0
             var warning: String?
-            if lane.backend.peakLevel < 0.02 {
+            if lane.interrupted {
+                warning = L.t("capture was interrupted — partial audio kept", "采集中断——已保留已录部分")
+                warnings.append("\(lane.source.displayName): \(warning!)")
+            } else if lane.backend.peakLevel < 0.02 {
                 warning = L.t("no audio detected", "未检测到声音")
                 warnings.append("\(lane.source.displayName): \(warning!)")
             }

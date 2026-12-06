@@ -23,7 +23,7 @@ final class ReviewPanelController {
         let height = defaults.double(forKey: "review.height")
         panel.setContentSize(NSSize(width: width > 0 ? width : 560, height: height > 0 ? height : 250))
         // Rebuild the content so each dictation starts with fresh editor state
-        let host = NSHostingView(rootView: ReviewView().environmentObject(AppState.shared))
+        let host = NSHostingView(rootView: LanguageScoped { ReviewView() }.environmentObject(AppState.shared))
         host.frame = panel.contentLayoutRect
         host.autoresizingMask = [.width, .height]
         panel.contentView = host
@@ -96,7 +96,7 @@ struct ReviewView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                Text(L.t("Copied — want to touch it up?", "已复制 — 需要修改吗？"))
+                Text(L.t("Copied", "已复制"))
                     .font(.callout.weight(.semibold))
                 Spacer()
                 Text(L.t("\(editedText.count) chars", "\(editedText.count) 字"))
@@ -131,11 +131,9 @@ struct ReviewView: View {
             HStack(spacing: 10) {
                 aiFixButton
 
-                Text(aiStatus ?? (edited
-                     ? L.t("Edits are re-copied and taught to the lexicon", "修改会重新复制，并让词典学习你的改法")
-                     : L.t("You can already ⌘V into your target app", "可直接去目标输入框 ⌘V 粘贴")))
+                Text(aiStatus ?? "")
                     .font(.caption)
-                    .foregroundStyle(aiStatus == nil ? .tertiary : .secondary)
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
                 Spacer()
                 Button(L.t("Dismiss", "放弃")) {
@@ -209,16 +207,12 @@ struct ReviewView: View {
         }
         .disabled(aiRunning || editedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         .keyboardShortcut("j", modifiers: .command)
-        .help(AICorrector.isConfigured
-              ? L.t("Proofread with \(AICorrector.configuredLabel) using your lexicon (⌘J)",
-                    "用 \(AICorrector.configuredLabel) 修正，会参考你的词库（⌘J）")
-              : L.t("Set up under Settings → AI Correction first", "先到「设置 → AI 修正」选择模型"))
     }
 
     private func runAIFix() {
         countdown = nil
         guard AICorrector.isConfigured else {
-            aiStatus = L.t("Not configured — see Settings → AI Correction", "未配置 — 见 设置 → AI 修正")
+            aiStatus = L.t("AI Cleanup isn't set up yet — choose a model in Settings.", "AI 清理还没有配置，请到「设置」选择模型。")
             return
         }
         aiRunning = true

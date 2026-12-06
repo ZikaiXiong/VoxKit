@@ -1,43 +1,72 @@
 import Foundation
 import AVFoundation
-import AudioToolbox
+import CoreMedia
+import os
 
-/// Microphone recorder: writes a standard 16kHz / mono / 16-bit WAV (the most
-/// size-efficient format cloud models accept).
+/// Microphone recorder. Captures from a **specific** input device via
+/// `AVCaptureSession` and writes the app's canonical 16 kHz / mono / 16-bit WAV.
 ///
-/// Robustness: AVAudioEngine occasionally "starts" without ever delivering input
-/// buffers (stale hardware format, device handoff, another app holding the mic).
-/// The tap therefore uses the bus's live format (format: nil), the converter is
-/// created lazily from the first real buffer, and a watchdog rebuilds the engine
-/// automatically if no audio arrives shortly after start.
-final class AudioRecorder: ObservableObject {
+/// Why AVCaptureSession instead of AVAudioEngine:
+///   `AVAudioEngine.inputNode` is permanently coupled to whatever device was the
+///   *system default* when the node was created. Pointing it at any other device
+///   (via `kAudioOutputUnitProperty_CurrentDevice` or `AUAudioUnit.setDeviceID`)
+///   leaves the node's format stale — `engine.start()` either throws
+///   `kAudioUnitErr_FormatNotSupported (-10868)` or "succeeds" but delivers zero
+///   buffers. This was verified on-device: pinning a 48 kHz mic while AirPods
+///   (24 kHz) was the default gave 0 buffers from AVAudioEngine but 90+ buffers
+///   from AVAudioEngine's replacement here. `AVCaptureSession` opens a device by
+///   `uniqueID` (== the CoreAudio device UID) with no default-coupling, delivers
+///   the device's real format, and runs many devices simultaneously — exactly
+///   what the meeting multi-track path needs.
+///
+/// Threading: session lifecycle runs on `sessionQueue` (serial, off-main → no UI
+/// freezes). Sample buffers arrive on `sampleQueue`. Shared file/converter/flags
+/// are guarded by `ioLock`. @Published values are published on the main queue.
+final class AudioRecorder: NSObject, ObservableObject, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
     @Published private(set) var level: Float = 0
     @Published private(set) var elapsed: TimeInterval = 0
     /// True once the first buffer actually arrived — drives the "starting mic…" UI state
     @Published private(set) var isReceivingAudio = false
-    /// Highest level seen in this recording — near-zero means the mic captured no sound
+    /// Highest level seen — near-zero means the mic captured no sound
     private(set) var peakLevel: Float = 0
 
-    private var engine: AVAudioEngine?
-    /// Guards file/converter state shared between the tap (audio thread) and teardown (main thread)
+    private let sessionQueue = DispatchQueue(label: "com.zikai.voxkit.recorder.session", qos: .userInitiated)
+    private let sampleQueue  = DispatchQueue(label: "com.zikai.voxkit.recorder.samples", qos: .userInitiated)
+
+    private var session: AVCaptureSession?
     private let ioLock = NSLock()
     private var file: AVAudioFile?
     private var converter: AVAudioConverter?
     private var lastInputFormat: AVAudioFormat?
     private(set) var fileURL: URL?
     private var writtenFrames: Int64 = 0
-    private var lastUIUpdate: CFAbsoluteTime = 0
     private var gotAudio = false
+    private var paused = false
+    private var lastUIUpdate: CFAbsoluteTime = 0
     private var watchdog: DispatchWorkItem?
 
     /// Raw-format buffer callback (feeds Apple live recognition)
     var bufferHandler: ((AVAudioPCMBuffer) -> Void)?
-    /// Called on the main queue when the engine failed to deliver audio after retries
+    /// Called on the main queue when capture failed to deliver audio
     var onStartupFailure: (() -> Void)?
+    /// Called on the main queue when capture dies mid-recording (device unplugged,
+    /// HAL error) AFTER audio was already delivered. The file is finalized and
+    /// kept — callers should salvage it, not delete it. Falls back to
+    /// `onStartupFailure` when unset.
+    var onInterrupted: (() -> Void)?
 
-    private let outFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
+    private let outFormat = AudioFormatUtil.canonicalOutput
 
-    var isRunning: Bool { engine?.isRunning ?? false }
+    /// Forces a uniform float32 delivery format so the level meter (which reads
+    /// `floatChannelData`) works for every device; rate/channels stay native and
+    /// the converter normalizes to the canonical output.
+    private static let captureSettings: [String: Any] = [
+        AVFormatIDKey: kAudioFormatLinearPCM,
+        AVLinearPCMIsFloatKey: true,
+        AVLinearPCMBitDepthKey: 32,
+        AVLinearPCMIsBigEndianKey: false,
+        AVLinearPCMIsNonInterleaved: false,
+    ]
 
     static func ensurePermission() async -> Bool {
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
@@ -47,109 +76,183 @@ final class AudioRecorder: ObservableObject {
         }
     }
 
-    func start(to url: URL, device: AudioDeviceID? = nil) throws {
-        try startEngine(to: url, device: device)
-        armWatchdog(device: device, retriesLeft: 2)
+    /// Starts recording to `url` from the device with `deviceUID` (nil/"" = system
+    /// default). Async: the capture setup runs off the main thread. Throws a clear,
+    /// user-facing error if the device can't be opened.
+    func start(to url: URL, deviceUID: String? = nil) async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            sessionQueue.async {
+                do {
+                    try self.startSessionLocked(to: url, deviceUID: deviceUID)
+                    cont.resume()
+                } catch {
+                    self.teardownLocked()
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+        armWatchdog(deviceUID: deviceUID, url: url, retriesLeft: 1)
     }
 
-    private func startEngine(to url: URL, device: AudioDeviceID?) throws {
-        teardownEngine()
-        let engine = AVAudioEngine()
-        let input = engine.inputNode
-        // Pin the input source (nil = follow the system default)
-        if var deviceID = device, let audioUnit = input.audioUnit {
-            AudioUnitSetProperty(audioUnit,
-                                 kAudioOutputUnitProperty_CurrentDevice,
-                                 kAudioUnitScope_Global, 0,
-                                 &deviceID, UInt32(MemoryLayout<AudioDeviceID>.size))
+    // MARK: Session lifecycle (all on sessionQueue)
+
+    private func startSessionLocked(to url: URL, deviceUID: String?) throws {
+        teardownLocked()
+
+        let device: AVCaptureDevice
+        if let uid = deviceUID, !uid.isEmpty {
+            guard let d = AVCaptureDevice(uniqueID: uid) else {
+                AudioLog.recorder.error("device uid=\(uid, privacy: .public) not openable")
+                throw VoxError.message(L.t("Couldn't open the selected microphone (it may be disconnected). Pick another mic and try again.",
+                                           "无法打开所选麦克风（可能已断开）。请换一个麦克风后重试。"))
+            }
+            device = d
+        } else {
+            guard let d = AVCaptureDevice.default(for: .audio) else {
+                throw VoxError.message(L.t("No usable microphone input found.", "没有检测到可用的麦克风输入设备。"))
+            }
+            device = d
         }
-        let inFormat = input.outputFormat(forBus: 0)
-        guard inFormat.sampleRate > 0, inFormat.channelCount > 0 else {
-            throw VoxError.message(L.t("No usable microphone input found", "没有检测到可用的麦克风输入设备"))
+
+        let input: AVCaptureDeviceInput
+        do {
+            input = try AVCaptureDeviceInput(device: device)
+        } catch {
+            AudioLog.recorder.error("AVCaptureDeviceInput failed for \(device.uniqueID, privacy: .public): \((error as NSError).localizedDescription, privacy: .public)")
+            throw VoxError.message(L.t("Couldn't open the selected microphone (it may be in use or unsupported). Pick another mic and try again.",
+                                       "无法打开所选麦克风（可能正被占用或不受支持）。请换一个麦克风后重试。"))
         }
-        let settings: [String: Any] = [
-            AVFormatIDKey: kAudioFormatLinearPCM,
-            AVSampleRateKey: 16000.0,
-            AVNumberOfChannelsKey: 1,
-            AVLinearPCMBitDepthKey: 16,
-            AVLinearPCMIsFloatKey: false,
-            AVLinearPCMIsBigEndianKey: false,
-        ]
-        file = try AVAudioFile(forWriting: url, settings: settings, commonFormat: .pcmFormatInt16, interleaved: true)
-        converter = nil          // built lazily from the first buffer's real format
+
+        let session = AVCaptureSession()
+        let output = AVCaptureAudioDataOutput()
+        output.audioSettings = Self.captureSettings
+        output.setSampleBufferDelegate(self, queue: sampleQueue)
+        guard session.canAddInput(input), session.canAddOutput(output) else {
+            throw VoxError.message(L.t("This microphone can't be captured.", "无法采集该麦克风。"))
+        }
+        session.beginConfiguration()
+        session.addInput(input)
+        session.addOutput(output)
+        session.commitConfiguration()
+
+        let newFile = try AVAudioFile(forWriting: url,
+                                      settings: AudioFormatUtil.canonicalFileSettings,
+                                      commonFormat: .pcmFormatInt16, interleaved: true)
+        ioLock.lock()
+        file = newFile
+        converter = nil
         lastInputFormat = nil
-        fileURL = url
         writtenFrames = 0
         gotAudio = false
+        paused = false
+        ioLock.unlock()
+        fileURL = url
 
-        // format: nil — follow whatever the hardware actually delivers. Passing a
-        // pre-read format can silently kill the tap when the device wakes up at a
-        // different sample rate.
-        input.installTap(onBus: 0, bufferSize: 4096, format: nil) { [weak self] buffer, _ in
-            self?.handle(buffer)
+        // Assign BEFORE adding the observer / starting: if startRunning() fails, the
+        // throw unwinds through teardownLocked(), which removes the observer and
+        // stops the session via self.session. Registering the observer while
+        // self.session is still nil would leak it (and retain self) on that session.
+        self.session = session
+        NotificationCenter.default.addObserver(self, selector: #selector(sessionRuntimeError(_:)),
+                                               name: .AVCaptureSessionRuntimeError, object: session)
+        AudioLog.recorder.log("start: device=\(device.localizedName, privacy: .public) uid=\(device.uniqueID, privacy: .public)")
+        session.startRunning()
+        guard session.isRunning else {
+            throw VoxError.message(L.t("Recording session couldn't start.", "录音会话无法启动。"))
         }
-        engine.prepare()
-        try engine.start()
-        self.engine = engine
-        peakLevel = 0
+
         DispatchQueue.main.async {
+            self.peakLevel = 0
             self.level = 0
             self.elapsed = 0
             self.isReceivingAudio = false
         }
     }
 
-    /// If no buffer arrives shortly after start, rebuild the engine (the silent-start
-    /// failure is transient — a fresh engine almost always recovers it).
-    private func armWatchdog(device: AudioDeviceID?, retriesLeft: Int) {
-        watchdog?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, self.engine != nil, !self.gotAudio else { return }
-            if retriesLeft > 0, let url = self.fileURL {
-                if (try? self.startEngine(to: url, device: device)) != nil {
-                    self.armWatchdog(device: device, retriesLeft: retriesLeft - 1)
+    /// AVCaptureSession reliably delivers buffers within ~tens of ms; if NOTHING
+    /// arrives in 1.5 s the device is genuinely not producing audio (gone/busy) —
+    /// rebuild once, then surface a clear failure. (A working-but-silent mic still
+    /// delivers near-zero-level buffers, so it won't trip this.)
+    private func armWatchdog(deviceUID: String?, url: URL, retriesLeft: Int) {
+        sessionQueue.async {
+            self.watchdog?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.session != nil, !self.didGetAudio() else { return }
+                AudioLog.recorder.log("watchdog: no audio after start; retriesLeft=\(retriesLeft)")
+                if retriesLeft > 0 {
+                    do {
+                        try self.startSessionLocked(to: url, deviceUID: deviceUID)
+                        self.armWatchdog(deviceUID: deviceUID, url: url, retriesLeft: retriesLeft - 1)
+                    } catch {
+                        AudioLog.recorder.error("watchdog rebuild failed: \(error.localizedDescription, privacy: .public)")
+                        self.failStartup()
+                    }
                 } else {
                     self.failStartup()
                 }
+            }
+            self.watchdog = work
+            self.sessionQueue.asyncAfter(deadline: .now() + 1.5, execute: work)
+        }
+    }
+
+    @objc private func sessionRuntimeError(_ note: Notification) {
+        let err = note.userInfo?[AVCaptureSessionErrorKey] as? NSError
+        AudioLog.recorder.error("session runtime error: \(err?.localizedDescription ?? "?", privacy: .public)")
+        sessionQueue.async {
+            if self.didGetAudio() {
+                // Mid-recording death (device unplugged, HAL reset): finalize and
+                // KEEP the audio captured so far — this must never delete a
+                // recording that was running fine for minutes.
+                AudioLog.recorder.error("capture interrupted mid-recording; keeping the partial file")
+                self.teardownLocked()
+                DispatchQueue.main.async { (self.onInterrupted ?? self.onStartupFailure)?() }
             } else {
                 self.failStartup()
             }
         }
-        watchdog = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9, execute: work)
     }
 
-    private func failStartup() {
-        teardownEngine()
+    private func failStartup() {     // sessionQueue
+        AudioLog.recorder.error("startup failed: capture delivered no audio")
+        teardownLocked()
         DispatchQueue.main.async { self.onStartupFailure?() }
     }
 
-    func pause() { engine?.pause() }
+    func pause() { ioLock.lock(); paused = true; ioLock.unlock() }
 
-    func resume() { try? engine?.start() }
+    func resume() { ioLock.lock(); paused = false; ioLock.unlock() }
 
-    /// Stops recording and finalizes the file; returns the audio URL
+    /// Stops recording and finalizes the file; returns the audio URL.
     @discardableResult
-    func stop() -> URL? {
-        let url = fileURL
-        teardownEngine()
-        return url
+    func stop() async -> URL? {
+        await withCheckedContinuation { (cont: CheckedContinuation<URL?, Never>) in
+            sessionQueue.async {
+                let url = self.fileURL
+                self.teardownLocked()
+                cont.resume(returning: url)
+            }
+        }
     }
 
-    /// Cancels and deletes the file
+    /// Cancels and deletes the file.
     func cancel() {
-        let url = fileURL
-        teardownEngine()
-        if let url { try? FileManager.default.removeItem(at: url) }
-        fileURL = nil
+        sessionQueue.async {
+            let url = self.fileURL
+            self.teardownLocked()
+            self.fileURL = nil
+            if let url { try? FileManager.default.removeItem(at: url) }
+        }
     }
 
-    private func teardownEngine() {
+    private func teardownLocked() {     // sessionQueue
         watchdog?.cancel()
         watchdog = nil
-        engine?.inputNode.removeTap(onBus: 0)
-        engine?.stop()
-        engine = nil
+        if let session {
+            NotificationCenter.default.removeObserver(self, name: .AVCaptureSessionRuntimeError, object: session)
+            if session.isRunning { session.stopRunning() }
+        }
+        session = nil
         ioLock.lock()
         file = nil       // releasing finalizes the WAV header
         converter = nil
@@ -157,12 +260,38 @@ final class AudioRecorder: ObservableObject {
         ioLock.unlock()
     }
 
-    // Audio-capture thread
-    private func handle(_ buffer: AVAudioPCMBuffer) {
-        if !gotAudio {
-            gotAudio = true
+    private func didGetAudio() -> Bool {
+        ioLock.lock(); defer { ioLock.unlock() }; return gotAudio
+    }
+
+    // MARK: Sample delivery (sampleQueue)
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard sampleBuffer.isValid, CMSampleBufferDataIsReady(sampleBuffer) else { return }
+        guard let fmtDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(fmtDesc) else { return }
+        var asbd = asbdPtr.pointee
+        guard let inFormat = AVAudioFormat(streamDescription: &asbd) else { return }
+        let frames = AVAudioFrameCount(CMSampleBufferGetNumSamples(sampleBuffer))
+        guard frames > 0, let inBuf = AVAudioPCMBuffer(pcmFormat: inFormat, frameCapacity: frames) else { return }
+        inBuf.frameLength = frames
+        guard CMSampleBufferCopyPCMDataIntoAudioBufferList(sampleBuffer, at: 0, frameCount: Int32(frames),
+                                                           into: inBuf.mutableAudioBufferList) == noErr else { return }
+        handle(inBuf, inFormat: inFormat)
+    }
+
+    private func handle(_ buffer: AVAudioPCMBuffer, inFormat: AVAudioFormat) {
+        ioLock.lock()
+        let firstBuffer = !gotAudio
+        if firstBuffer { gotAudio = true }
+        let isPaused = paused
+        ioLock.unlock()
+        if firstBuffer {
+            AudioLog.recorder.log("first buffer: \(inFormat.logDescription, privacy: .public) frames=\(buffer.frameLength)")
             DispatchQueue.main.async { self.isReceivingAudio = true }
         }
+        if isPaused { return }
+
         bufferHandler?(buffer)
 
         var rms: Float = 0
@@ -183,12 +312,14 @@ final class AudioRecorder: ObservableObject {
             lastInputFormat = buffer.format
         }
         let converter = self.converter
-        let file = self.file
         ioLock.unlock()
-        if let converter, let file {
-            let ratio = outFormat.sampleRate / buffer.format.sampleRate
-            let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64
-            if let out = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: capacity) {
+
+        if let converter {
+            let capacity = AudioFormatUtil.converterOutputCapacity(
+                inputFrames: buffer.frameLength,
+                fromSampleRate: buffer.format.sampleRate,
+                toSampleRate: outFormat.sampleRate)
+            if capacity > 0, let out = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: capacity) {
                 var fed = false
                 var convError: NSError?
                 let status = converter.convert(to: out, error: &convError) { _, inputStatus in
@@ -198,13 +329,24 @@ final class AudioRecorder: ObservableObject {
                     return buffer
                 }
                 if status != .error, out.frameLength > 0 {
-                    try? file.write(from: out)
-                    writtenFrames += Int64(out.frameLength)
+                    // Write under the lock so a concurrent teardown can't release the
+                    // file mid-write (AVAudioFile is not thread-safe).
+                    ioLock.lock()
+                    if let file = self.file {
+                        try? file.write(from: out)
+                        writtenFrames += Int64(out.frameLength)
+                    }
+                    ioLock.unlock()
+                } else if status == .error, let convError {
+                    AudioLog.recorder.error("convert error: \(convError.localizedDescription, privacy: .public)")
                 }
             }
         }
 
-        let seconds = Double(writtenFrames) / 16000.0
+        ioLock.lock()
+        let totalFrames = writtenFrames
+        ioLock.unlock()
+        let seconds = Double(totalFrames) / outFormat.sampleRate
         let now = CFAbsoluteTimeGetCurrent()
         if now - lastUIUpdate > 0.06 {
             lastUIUpdate = now

@@ -8,6 +8,25 @@ enum VoxError: LocalizedError {
         if case .message(let m) = self { return m }
         return nil
     }
+
+    /// Errors worth extra retries: transient server trouble (5xx / rate limits)
+    /// or flaky-network transport failures (TLS resets, dropped connections,
+    /// timeouts) — the exact failures long uploads hit on unstable networks.
+    static func isTransient(_ error: Error) -> Bool {
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .timedOut, .networkConnectionLost, .secureConnectionFailed,
+                 .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed,
+                 .notConnectedToInternet, .requestBodyStreamExhausted:
+                return true
+            default:
+                return false
+            }
+        }
+        let detail = error.localizedDescription
+        return detail.contains(" 500") || detail.contains(" 502") || detail.contains(" 503")
+            || detail.contains(" 429") || detail.lowercased().contains("timed out")
+    }
 }
 
 enum TranscriptionMode: String, Codable, CaseIterable, Identifiable {
@@ -53,9 +72,14 @@ struct TranscriptVersion: Codable, Identifiable, Hashable {
     var originalText: String
     var correctedText: String?
     var chunkCount: Int = 1
+    /// Something went wrong that the reader should know (failed chunks, failed cleanup)
     var note: String?
     /// For meeting transcripts: which track or mix this came from (Optional → migration-safe)
     var source: String?
+    /// Stable id (UUID string) of the track/mix this transcript came from, so the
+    /// meeting view can show each source's transcript individually even if labels
+    /// collide or change. Optional → migration-safe (legacy rows match by `source`).
+    var sourceID: String?
 
     /// Prefers the corrected text when available
     var displayText: String {
@@ -157,9 +181,13 @@ enum Format {
         let f = DateFormatter()
         if L.zh {
             f.dateFormat = "M月d日 HH:mm"
-        } else {
+        } else if L.lang == "en" {
             f.locale = Locale(identifier: "en_US_POSIX")
             f.dateFormat = "MMM d, HH:mm"
+        } else {
+            // Spanish / French / Japanese: month names and order in that language
+            f.locale = Locale(identifier: L.lang)
+            f.setLocalizedDateFormatFromTemplate("MMMdHHmm")
         }
         return f.string(from: d)
     }

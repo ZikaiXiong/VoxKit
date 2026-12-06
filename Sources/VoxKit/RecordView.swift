@@ -102,8 +102,7 @@ private struct RecordContent: View {
                 Text(state.uiMode == .quick
                      ? L.t("Click to start, or press \(HotkeyPreset.current().label) anywhere",
                            "点击开始，或在任何地方按 \(HotkeyPreset.current().label)")
-                     : L.t("Click to start a meeting recording — pausable, long audio auto-splits",
-                           "点击开始会议录音，支持暂停、超长自动分段"))
+                     : L.t("Click to start recording", "点击开始录音"))
                     .foregroundStyle(.secondary)
                 inFlightProgress
             }
@@ -232,34 +231,23 @@ private struct RecordContent: View {
                     }
                     .fixedSize()
 
-                    ModelGuideButton(kind: .transcription)
-
                     Spacer()
-
-                    if AICorrector.autoEnabled && AICorrector.isConfigured {
-                        TagChip(text: L.t("AI correction on", "AI 修正已开启"), color: .indigo)
-                    }
                 }
             }
         }
         .disabled(busyRecording || state.phase == .processing)
     }
 
+    /// Shown only when something is missing
     @ViewBuilder
     private var keyStatus: some View {
-        if state.provider.needsKey {
-            if Keychain.has(account: state.provider.id) {
-                TagChip(text: L.t("Key configured", "密钥已配置"), color: .green)
-            } else {
-                Button {
-                    state.selectedPage = .settings
-                } label: {
-                    TagChip(text: L.t("No API key — click to set up", "缺少 API Key，点此配置"), color: .orange)
-                }
-                .buttonStyle(.plain)
+        if state.provider.needsKey, !Keychain.has(account: state.provider.id) {
+            Button {
+                state.selectedPage = .settings
+            } label: {
+                TagChip(text: L.t("No API key — click to set up", "缺少 API Key，点此配置"), color: .orange)
             }
-        } else {
-            TagChip(text: L.t("Offline · Free", "离线 · 免费"), color: .blue)
+            .buttonStyle(.plain)
         }
     }
 }
@@ -272,21 +260,9 @@ private struct MeetingSetupView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
-            HStack(spacing: 6) {
-                Image(systemName: "person.2.fill").foregroundStyle(.secondary)
-                Text(L.t("Records local meeting audio — make sure everyone consents before recording.",
-                         "本工具录制本地会议音频，录音前请确保所有参与者知情同意。"))
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Divider()
             ForEach(state.availableMeetingSources()) { source in
                 MeetingSourceRow(state: state, source: source)
             }
-            Text(L.t("“System Audio (Native)” captures your Mac's sound with no extra software (asks for Screen Recording permission on first use). A loopback device like BlackHole also works.",
-                     "「系统声音（原生）」无需安装任何软件即可录制电脑的声音（首次使用会请求「屏幕录制」权限）。回环设备（如 BlackHole）同样可用。"))
-                .font(.caption2).foregroundStyle(.tertiary)
-                .fixedSize(horizontal: false, vertical: true)
         }
         .frame(width: 470, alignment: .leading)
         .padding(.vertical, 4)
@@ -326,11 +302,6 @@ private struct MeetingSourceRow: View {
                 Text(source.displayName).foregroundStyle(.secondary).lineLimit(1)
             }
 
-            if source.kind == .systemAudioNative {
-                TagChip(text: L.t("native", "原生"), color: .blue)
-            } else if source.kind == .systemLoopback {
-                TagChip(text: L.t("loopback", "回环"), color: .purple)
-            }
             Spacer()
         }
     }

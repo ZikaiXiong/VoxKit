@@ -1,4 +1,6 @@
 import Foundation
+import AVFoundation
+import os
 
 /// A capture backend for one meeting track. Two implementations:
 /// - `MicBackend` — an AVFoundation microphone/input device (wraps the proven,
@@ -17,8 +19,12 @@ protocol LaneBackend: AnyObject {
     var currentLevel: Float { get }
     /// Highest level seen — near-zero means no audio was captured
     var peakLevel: Float { get }
-    /// Invoked (main queue) if the backend stops delivering audio unexpectedly
+    /// Invoked (main queue) if the backend never delivered audio — the lane
+    /// produced nothing and its track is dropped
     var onStartupFailure: (() -> Void)? { get set }
+    /// Invoked (main queue) if capture dies mid-recording after audio WAS
+    /// delivered — the partial file is finalized and kept
+    var onInterrupted: (() -> Void)? { get set }
     /// Manifest tag: "avfoundation" / "screen_capture_kit"
     var backendID: String { get }
 }
@@ -39,12 +45,29 @@ final class MicBackend: LaneBackend {
         set { recorder.onStartupFailure = newValue }
     }
 
-    func start(to url: URL) async throws {
-        let device = deviceUID.isEmpty ? nil : AudioDeviceManager.shared.resolve(uid: deviceUID)
-        try recorder.start(to: url, device: device)
+    var onInterrupted: (() -> Void)? {
+        get { recorder.onInterrupted }
+        set { recorder.onInterrupted = newValue }
     }
 
-    func stop() async -> URL? { recorder.stop() }
+    func start(to url: URL) async throws {
+        let resolvedUID: String?
+        switch AudioDeviceManager.shared.resolutionForRecording(uid: deviceUID) {
+        case .systemDefault:
+            resolvedUID = nil
+        case .resolved:
+            resolvedUID = deviceUID
+        case .unavailable:
+            // A picked meeting mic that's gone is a hard failure for THIS lane — we
+            // must not silently swap in the default (that would capture the wrong
+            // source). MeetingRecorder flags the lane and keeps the others going.
+            throw VoxError.message(L.t("This microphone is no longer available.", "该麦克风已不可用。"))
+        }
+        AudioLog.meeting.log("lane start uid=\(self.deviceUID, privacy: .public)")
+        try await recorder.start(to: url, deviceUID: resolvedUID)
+    }
+
+    func stop() async -> URL? { await recorder.stop() }
     func cancel() { recorder.cancel() }
     func pause() { recorder.pause() }
     func resume() { recorder.resume() }
