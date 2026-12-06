@@ -126,6 +126,11 @@ VoxKit asks only for what each feature needs:
 | **Accessibility** | only if you enable *auto-paste* | simulating `⌘V` into the frontmost app |
 | **Screen Recording** | only if you record *System Audio* in a meeting | macOS routes system-audio capture through ScreenCaptureKit; no video is kept |
 
+After an update, macOS can keep showing VoxKit switched on under *Screen & System
+Audio Recording* while refusing the new build — the app is not notarized, so each
+build counts as a different app. Select VoxKit in that list, remove it with **–**,
+then reopen VoxKit and allow it again.
+
 API keys are written to your login Keychain under the service
 `com.zikai.voxkit` and are sent only as authorization headers to the service they
 belong to. Nothing else leaves your machine.

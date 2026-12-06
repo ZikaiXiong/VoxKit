@@ -319,18 +319,25 @@ private struct LaneMeterRow: View {
     }
 
     var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: icon)
-                .foregroundStyle(lane.failed ? Color.orange : Color.secondary)
-                .frame(width: 18)
-            Text(lane.source.displayName).font(.callout).lineLimit(1).frame(width: 150, alignment: .leading)
-            if lane.failed {
-                Text(L.t("could not open", "无法打开")).font(.caption).foregroundStyle(.orange)
-            } else {
-                LevelMeter(level: active ? lane.level : 0, barCount: 15,
-                           maxBarHeight: 22, minBarHeight: 3)
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 10) {
+                Image(systemName: icon)
+                    .foregroundStyle(lane.failed ? Color.orange : Color.secondary)
+                    .frame(width: 18)
+                Text(lane.source.displayName).font(.callout).lineLimit(1).frame(width: 150, alignment: .leading)
+                if !lane.failed {
+                    LevelMeter(level: active ? lane.level : 0, barCount: 15,
+                               maxBarHeight: 22, minBarHeight: 3)
+                }
+                Spacer()
             }
-            Spacer()
+            if lane.failed {
+                // Say why, so the fix doesn't have to be guessed
+                Text(lane.lastError?.localizedDescription ?? L.t("could not open", "无法打开"))
+                    .font(.caption).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, 28)
+            }
         }
     }
 }

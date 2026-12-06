@@ -4,7 +4,6 @@ import Foundation
 /// Sentences with runtime values live in the `…Templates` tables, with `%@` per value.
 enum Translations {
     static let es: [String: String] = [
-        "Apple Intelligence (on-device)": "Apple Intelligence (en el dispositivo)",
         "The text may be Chinese, English, or mixed.": "El texto puede estar en chino, en inglés o mezclado.",
         "Apple Intelligence is unavailable. Enable it in System Settings.": "Apple Intelligence no está disponible. Actívalo en Ajustes del Sistema.",
         "Blocked by Apple's safety guardrails; the original text was kept (try a cloud model in Settings).": "Bloqueado por las protecciones de seguridad de Apple; se conservó el texto original (prueba un modelo en la nube en Ajustes).",
@@ -184,7 +183,6 @@ enum Translations {
         "Stop using": "Dejar de usar",
         "voice name": "nombre de la voz",
         "model name": "nombre del modelo",
-        "System audio needs Screen Recording permission. Enable VoxKit under System Settings → Privacy & Security → Screen Recording, then try again.": "El audio del sistema necesita permiso de Grabación de pantalla. Activa VoxKit en Ajustes del Sistema → Privacidad y seguridad → Grabación de pantalla y vuelve a intentarlo.",
         "No display available for system audio capture.": "No hay ninguna pantalla disponible para capturar el audio del sistema.",
         "Could not start system-audio capture: ": "No se pudo iniciar la captura del audio del sistema: ",
         "No audio chunks to merge": "No hay fragmentos de audio que unir",
@@ -221,6 +219,7 @@ enum Translations {
         "Use for transcription": "Usar para transcribir",
         "Pin": "Fijar",
         "1 day": "1 día",
+        "System audio needs the Screen Recording permission. Open System Settings → Privacy & Security → Screen & System Audio Recording and turn VoxKit on. If it is already on, remove it with “–”, then quit and reopen VoxKit.": "El audio del sistema necesita el permiso de grabación de pantalla. Abre Ajustes del Sistema → Privacidad y seguridad → Grabación de pantalla y audio del sistema y activa VoxKit. Si ya está activado, elimínalo con «–» y luego cierra y vuelve a abrir VoxKit.",
     ]
 
     /// Spanish sentences with runtime values. Keys are the English text with each
@@ -262,7 +261,6 @@ enum Translations {
         "all %@ chunks failed — last error: ": "los %@ fragmentos fallaron; último error: ",
     ]
     static let fr: [String: String] = [
-        "Apple Intelligence (on-device)": "Apple Intelligence (sur l'appareil)",
         "The text may be Chinese, English, or mixed.": "Le texte peut être en chinois, en anglais ou mixte.",
         "Apple Intelligence is unavailable. Enable it in System Settings.": "Apple Intelligence n'est pas disponible. Activez-le dans Réglages Système.",
         "Blocked by Apple's safety guardrails; the original text was kept (try a cloud model in Settings).": "Bloqué par les garde-fous de sécurité d'Apple ; le texte original a été conservé (essayez un modèle cloud dans Réglages).",
@@ -442,7 +440,6 @@ enum Translations {
         "Stop using": "Ne plus utiliser",
         "voice name": "nom de la voix",
         "model name": "nom du modèle",
-        "System audio needs Screen Recording permission. Enable VoxKit under System Settings → Privacy & Security → Screen Recording, then try again.": "L'audio système nécessite l'autorisation d'Enregistrement de l'écran. Activez VoxKit dans Réglages Système → Confidentialité et sécurité → Enregistrement de l'écran, puis réessayez.",
         "No display available for system audio capture.": "Aucun écran disponible pour la capture de l'audio système.",
         "Could not start system-audio capture: ": "Impossible de démarrer la capture de l'audio système : ",
         "No audio chunks to merge": "Aucun segment audio à fusionner",
@@ -479,6 +476,7 @@ enum Translations {
         "Use for transcription": "Utiliser pour la transcription",
         "Pin": "Épingler",
         "1 day": "1 jour",
+        "System audio needs the Screen Recording permission. Open System Settings → Privacy & Security → Screen & System Audio Recording and turn VoxKit on. If it is already on, remove it with “–”, then quit and reopen VoxKit.": "L’audio du système nécessite l’autorisation d’enregistrement de l’écran. Ouvrez Réglages Système → Confidentialité et sécurité → Enregistrement de l’écran et de l’audio système, puis activez VoxKit. S’il est déjà activé, supprimez-le avec « – », puis quittez et rouvrez VoxKit.",
     ]
 
     /// French sentences with runtime values. Keys are the English text with each
@@ -520,7 +518,6 @@ enum Translations {
         "all %@ chunks failed — last error: ": "les %@ segments ont échoué ; dernière erreur : ",
     ]
     static let ja: [String: String] = [
-        "Apple Intelligence (on-device)": "Apple Intelligence（オンデバイス）",
         "The text may be Chinese, English, or mixed.": "テキストは中国語・英語、またはその混在の場合があります。",
         "Apple Intelligence is unavailable. Enable it in System Settings.": "Apple Intelligenceは利用できません。システム設定で有効にしてください。",
         "Blocked by Apple's safety guardrails; the original text was kept (try a cloud model in Settings).": "Appleの安全ガードレールによりブロックされたため、元のテキストを保持しました（設定でクラウドモデルをお試しください）。",
@@ -700,7 +697,6 @@ enum Translations {
         "Stop using": "使用を停止",
         "voice name": "声の名前",
         "model name": "モデル名",
-        "System audio needs Screen Recording permission. Enable VoxKit under System Settings → Privacy & Security → Screen Recording, then try again.": "システム音声の収録には画面収録の許可が必要です。システム設定 → プライバシーとセキュリティ → 画面収録 で VoxKit を有効にしてから、もう一度お試しください。",
         "No display available for system audio capture.": "システム音声の収録に使えるディスプレイがありません。",
         "Could not start system-audio capture: ": "システム音声の収録を開始できませんでした：",
         "No audio chunks to merge": "結合する音声セグメントがありません",
@@ -737,6 +733,7 @@ enum Translations {
         "Use for transcription": "文字起こしに使用",
         "Pin": "ピン留め",
         "1 day": "1 日",
+        "System audio needs the Screen Recording permission. Open System Settings → Privacy & Security → Screen & System Audio Recording and turn VoxKit on. If it is already on, remove it with “–”, then quit and reopen VoxKit.": "システムオーディオの録音には「画面収録」の許可が必要です。システム設定 → プライバシーとセキュリティ → 画面収録とシステムオーディオ録音 で VoxKit をオンにしてください。すでにオンの場合は「–」で削除してから、VoxKit を終了して開き直してください。",
     ]
 
     /// Japanese sentences with runtime values. Keys are the English text with each

@@ -46,9 +46,11 @@ final class SystemAudioBackend: NSObject, LaneBackend, SCStreamOutput, SCStreamD
         do {
             content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         } catch {
+            // A switch that is already on can belong to an earlier build: macOS
+            // ties the grant to the exact signature, so say how to renew it.
             throw VoxError.message(L.t(
-                "System audio needs Screen Recording permission. Enable VoxKit under System Settings → Privacy & Security → Screen Recording, then try again.",
-                "录制系统声音需要「屏幕录制」权限。请在「系统设置 → 隐私与安全性 → 屏幕录制」中允许「声记」后重试。"))
+                "System audio needs the Screen Recording permission. Open System Settings → Privacy & Security → Screen & System Audio Recording and turn VoxKit on. If it is already on, remove it with “–”, then quit and reopen VoxKit.",
+                "录制系统声音需要「屏幕录制」权限。请到「系统设置 → 隐私与安全性 → 录屏与系统录音」打开「声记」。如果已经是打开的，先用「–」把它移除，再退出并重新打开声记。"))
         }
         guard let display = content.displays.first else {
             throw VoxError.message(L.t("No display available for system audio capture.", "没有可用于系统声音采集的显示器。"))
